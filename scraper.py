@@ -1097,6 +1097,7 @@ class MapsScraper:
         if proxy_list or proxy_file or no_proxy:
             self.proxy_manager = ProxyManager(proxy_list=proxy_list, proxy_file=proxy_file, no_proxy=no_proxy)
 
+        import gc
         chromium_args = [
             '--disable-dev-shm-usage',
             '--no-sandbox',
@@ -1104,7 +1105,18 @@ class MapsScraper:
             '--disable-gpu',
             '--disable-software-rasterizer',
             '--disable-extensions',
-            '--js-flags=--max-old-space-size=256',
+            '--js-flags=--max-old-space-size=64',
+            '--renderer-process-limit=1',
+            '--disable-site-isolation-trials',
+            '--disk-cache-size=1',
+            '--media-cache-size=1',
+            '--no-zygote',
+            '--disable-background-networking',
+            '--disable-background-timer-throttling',
+            '--disable-breakpad',
+            '--disable-component-update',
+            '--disable-domain-reliability',
+            '--disable-sync',
             '--disable-blink-features=AutomationControlled'
         ]
 
