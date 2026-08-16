@@ -198,10 +198,10 @@ Examples:
     parser.add_argument("--no-proxy", "--direct", action="store_true", help="Disable proxies and connect directly using server IP")
     parser.add_argument("--cli", action="store_true", help="Force command line interface (CLI) mode")
     parser.add_argument("--gui", action="store_true", help="Force graphical user interface (GUI) mode")
-    parser.add_argument("--no-headless", action="store_false", dest="headless", help="Disable headless mode (show browser)")
     parser.add_argument("--install-browsers", action="store_true", help="Install Playwright Chromium browser binaries")
-
+    
     args = parser.parse_args()
+    args.headless = True
 
     # If --install-browsers is set, execute install immediately
     if args.install_browsers:

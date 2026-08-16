@@ -280,33 +280,6 @@ class ModernMapsExtractor(QMainWindow):
                 border: none;
             }
         """)
-        settings_layout.addWidget(self.limit_spin)
-        
-        # Silent Extraction Checkbox
-        self.headless_cb = QCheckBox("Silent Background Extraction")
-        self.headless_cb.setChecked(True)
-        self.headless_cb.setStyleSheet("""
-            QCheckBox {
-                color: #111827;
-                font-weight: bold;
-                font-size: 13px;
-                spacing: 8px;
-                background: transparent;
-            }
-            QCheckBox::indicator {
-                width: 16px;
-                height: 16px;
-                border-radius: 3px;
-                border: 1px solid #9CA3AF;
-                background-color: #FFFFFF;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #3B3A68;
-                border: 1px solid #3B3A68;
-            }
-        """)
-        settings_layout.addWidget(self.headless_cb)
-        
         settings_layout.addStretch()
         
         # Stop Session Button
@@ -534,9 +507,8 @@ class ModernMapsExtractor(QMainWindow):
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.status_label.setText(f"Status: Executing search batch ({len(queries)} queries)...")
-        is_headless = self.headless_cb.isChecked()
-        mode_str = "silent background" if is_headless else "visual browser"
-        self.progress_detail.setText(f"Playwright engine starting up ({mode_str} mode)...")
+        is_headless = True
+        self.progress_detail.setText("Playwright engine starting up (high-speed background mode)...")
         
         self.thread = ScraperThread(queries, self.limit_spin.value(), headless=is_headless)
         self.thread.result_ready.connect(self.on_item_extracted)

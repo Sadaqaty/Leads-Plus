@@ -1180,6 +1180,19 @@ class MapsScraper:
                         context = await browser.new_context(**context_kwargs)
                         await context.add_init_script(STEALTH_JS)
                         page = await context.new_page()
+                        
+                        # Aggressively block non-essential media & stylesheets to drop RAM & CPU usage by ~80%
+                        async def _block_heavy_resources(route):
+                            if route.request.resource_type in ["image", "media", "font", "stylesheet"]:
+                                await route.abort()
+                            else:
+                                await route.continue_()
+
+                        try:
+                            await page.route("**/*", _block_heavy_resources)
+                        except Exception:
+                            pass
+
                         await self._navigate_with_retry(page, search_url, max_retries=1, timeout=20000, current_proxy=current_proxy)
                         nav_success = True
                         break
