@@ -35,7 +35,16 @@ def exe_dir():
 
 
 def resource_path(relative_path):
-    return os.path.join(bundle_dir(), relative_path)
+    candidate = os.path.join(bundle_dir(), relative_path)
+    if os.path.exists(candidate) or not is_frozen() or sys.platform != "darwin":
+        return candidate
+
+    macos_dir = os.path.dirname(os.path.abspath(sys.executable))
+    resources_dir = os.path.abspath(os.path.join(macos_dir, "..", "Resources"))
+    resources_candidate = os.path.join(resources_dir, relative_path)
+    if os.path.exists(resources_candidate):
+        return resources_candidate
+    return candidate
 
 
 def _writable(directory):

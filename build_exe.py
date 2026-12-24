@@ -15,6 +15,7 @@ Exit code is non-zero if any build fails (CI depends on this).
 """
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
@@ -22,15 +23,39 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 SPEC = os.path.join(BASE, "packaging", "leadpulse.spec")
 
 
+def package_macos_gui_browser(target):
+    """Copy Chromium into the macOS app without routing it through PyInstaller."""
+    if sys.platform != "darwin" or target != "gui":
+        return True
+
+    source = os.path.join(BASE, "ms-playwright")
+    app_dir = os.path.join(BASE, "dist", "LeadPulse.app")
+    destination = os.path.join(app_dir, "Contents", "Resources", "ms-playwright")
+    if not os.path.isdir(source) or not os.listdir(source):
+        print("ERROR: macOS GUI build requires ms-playwright; run "
+              "'python -m playwright install chromium'")
+        return False
+    if not os.path.isdir(app_dir):
+        print("ERROR: macOS GUI app bundle was not produced: dist/LeadPulse.app")
+        return False
+
+    shutil.rmtree(destination, ignore_errors=True)
+    shutil.copytree(source, destination, symlinks=True)
+    print("OK: Packaged macOS Chromium -> dist/LeadPulse.app/Contents/Resources/ms-playwright")
+    return True
+
+
 def build(target):
-    print(f"\n🚀 Building LeadPulse target: {target}")
+    print(f"\nBuilding LeadPulse target: {target}")
     env = dict(os.environ, LEADPULSE_TARGET=target)
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", SPEC]
     result = subprocess.run(cmd, cwd=BASE, env=env)
     if result.returncode != 0:
-        print(f"❌ Build failed: {target} (exit {result.returncode})")
+        print(f"ERROR: Build failed: {target} (exit {result.returncode})")
         return False
-    print(f"✅ Built: {target} -> dist/")
+    if not package_macos_gui_browser(target):
+        return False
+    print(f"OK: Built: {target} -> dist/")
     return True
 
 

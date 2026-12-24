@@ -115,6 +115,17 @@ class TestPackagingFiles(unittest.TestCase):
         self.assertIn('"PySide6"', spec)          # in excludes
         self.assertIn('add_data("ms-playwright"', spec)
         self.assertIn("server-standalone", spec)
+        self.assertIn('not (sys.platform == "darwin" and TARGET == "gui")', spec)
+
+    def test_macos_gui_packages_browser_after_pyinstaller(self):
+        builder = self.read("build_exe.py")
+        self.assertIn("package_macos_gui_browser", builder)
+        self.assertIn("Contents", builder)
+        self.assertIn("Resources", builder)
+        builder_bytes = builder.encode("ascii", "strict")
+        self.assertIn(b"Building LeadPulse target", builder_bytes)
+        app_paths = self.read("app_paths.py")
+        self.assertIn("resources_dir", app_paths)
 
     def test_workflow_builds_all_and_smokes_server(self):
         wf = self.read(os.path.join(".github", "workflows", "release.yml"))

@@ -44,9 +44,11 @@ add_data("config.env.example")
 add_data("config.env")          # shipped anon config, if CI created it
 add_data("icon.png")
 add_data("icon.ico")
-# Bundled Chromium for EVERY target that scrapes, standalone included
-# (it previously shipped the Playwright driver but no browser).
-if not TARGET == "query-generator":
+# Bundled Chromium for every target that scrapes, standalone included.
+# On macOS the GUI Chromium bundle must stay outside PyInstaller's
+# binary-processing/signing stage: PyInstaller cannot ad-hoc sign Chromium's
+# nested Chromium.app/framework layout.
+if not TARGET == "query-generator" and not (sys.platform == "darwin" and TARGET == "gui"):
     add_data("ms-playwright", "ms-playwright")
 
 try:
