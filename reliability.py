@@ -73,11 +73,15 @@ def atomic_write_text(path, text, encoding="utf-8"):
     os.replace(tmp_path, path)
 
 
-def classify_query_outcome(scraped_count, feed_seen, technical_error=None):
-    """stored / genuine_zero leave the queue; technical_failure must not."""
+def classify_query_outcome(scraped_count, feed_seen, technical_error=None, dropped=0):
+    """stored / genuine_zero leave the queue; technical_failure must not.
+
+    Drops with nothing stored are a failure, not a genuine zero: the
+    query stays queued for retry instead of being retired.
+    """
     if scraped_count > 0:
         return "stored"
-    if technical_error or not feed_seen:
+    if technical_error or not feed_seen or dropped > 0:
         return "technical_failure"
     return "genuine_zero"
 

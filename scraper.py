@@ -25,8 +25,11 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 class DeepCrawler:
-    def __init__(self, browser):
+    def __init__(self, browser, context=None):
         self.browser = browser
+        # Pages must come from the query context so deep crawl uses the
+        # same proxy/UA as Maps; browser.new_page() leaks the real IP.
+        self.context = context
         self.junk_patterns = [
             r'sentry.*\.io', r'wixpress\.com', r'example\.com', r'domain\.com', r'yourdomain\.com',
             r'mysite\.com', r'schema\.org', r'bootstrap', r'jquery', r'wordpress', r'github', r'gravatar',
@@ -98,7 +101,7 @@ class DeepCrawler:
         page = None
         try:
             # 1. Create lightweight page with resource interception & JS alert dismissal
-            page = await self.browser.new_page()
+            page = await (self.context or self.browser).new_page()
             page.on("dialog", lambda dialog: asyncio.create_task(dialog.dismiss()))
 
             async def _intercept(route):
@@ -154,7 +157,7 @@ class DeepCrawler:
                 if stop_event and stop_event.is_set(): break
                 sub_page = None
                 try:
-                    sub_page = await self.browser.new_page()
+                    sub_page = await (self.context or self.browser).new_page()
                     sub_page.on("dialog", lambda dialog: asyncio.create_task(dialog.dismiss()))
                     try:
                         await sub_page.route("**/*", _intercept)
@@ -1359,7 +1362,13 @@ class MapsScraper:
                                         item["name"] = resolved_name
                                     item["name_status"] = name_status
 
-                                if item and item.get("place_id") != "N/A" and item.get("name") != "N/A":
+                                if not item or item.get("place_id") in (None, "N/A") or item.get("name") in (None, "N/A"):
+                                    self.dropped_places += 1
+                                    logger.warning(
+                                        f"Dropping invalid place item (dropped #{self.dropped_places}): "
+                                        f"place_id={item.get('place_id') if item else None} "
+                                        f"name={item.get('name') if item else None} url={place_url}")
+                                else:
                                     # Deep web crawl if website is present
                                     website = item.get("website", "N/A")
                                     contacts = []
@@ -1369,7 +1378,7 @@ class MapsScraper:
 
                                     if website != "N/A" and website.startswith("http"):
                                         logger.info(f"Deep crawling website: {website}")
-                                        crawler = DeepCrawler(browser)
+                                        crawler = DeepCrawler(browser, context=context)
                                         try:
                                             crawl_budget = max(1.0, min(12.0, place_timer.remaining_s()))
                                             contacts, emails, phones, socials = await asyncio.wait_for(
@@ -1402,8 +1411,15 @@ class MapsScraper:
                                     # contact derived from collected fields.
                                     contacts = derive_contacts(item, contacts)
                                     item["contacts_count"] = len(contacts)
-                                    # Save Lead directly to Supabase & local SQLite
-                                    self.db.insert_lead(item)
+                                    # Save Lead directly to Supabase & local SQLite.
+                                    # Failed local persist must not count as
+                                    # stored (query would retire = silent loss).
+                                    if not self.db.insert_lead(item):
+                                        self.dropped_places += 1
+                                        logger.error(
+                                            f"Local persist FAILED for {item.get('name')} "
+                                            f"(dropped #{self.dropped_places}); not counting as stored.")
+                                        continue
                                     place_timer.mark("save")
                                     logger.info(f"⏱️ Place timing {item.get('name')}: {place_timer.summary()}")
                                     if item.get("place_id") and item["place_id"] != "N/A":
@@ -1492,7 +1508,7 @@ class MapsScraper:
                     gc.collect()
 
                     dropped_this_query = self.dropped_places - query_dropped_start
-                    outcome = classify_query_outcome(scraped_count, feed_seen, technical_error)
+                    outcome = classify_query_outcome(scraped_count, feed_seen, technical_error, dropped=dropped_this_query)
                     logger.info(
                         f"Query summary '{query}': outcome={outcome} stored={scraped_count} "
                         f"dropped={dropped_this_query} dedup_degraded={self.dedup_degraded}"

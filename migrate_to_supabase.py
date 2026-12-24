@@ -43,7 +43,7 @@ def migrate_to_supabase(csv_file=None, db_file=None, batch_size=25):
     csv_path = os.path.abspath(csv_file) if csv_file else os.path.join(base_dir, "mega_combined_leads.csv")
     if os.path.exists(csv_path):
         logger.info(f"Reading mega CSV file: {csv_path}")
-        with open(csv_path, "r", encoding="utf-8", errors="ignore") as fp:
+        with open(csv_path, "r", encoding="utf-8-sig", errors="ignore") as fp:
             reader = csv.DictReader(fp)
             rows = list(reader)
             logger.info(f"Found {len(rows)} records in mega CSV. Starting Smart-Merge Import to Supabase...")
