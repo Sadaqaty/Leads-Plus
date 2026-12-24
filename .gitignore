@@ -6,3 +6,17 @@ venv/
 __pycache__/
 cache/
 config.env
+
+# build outputs
+dist/
+build/
+*.spec.bak
+ms-playwright/
+deb_pkg/
+dist_installer/
+.venv/
+logs/
+*.deb
+*.dmg
+*.exe
+*.tar.gz

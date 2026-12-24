@@ -10,15 +10,20 @@ from PySide6.QtCore import Qt, QThread, Signal, Slot, QSize
 from PySide6.QtGui import QFont, QColor, QIcon, QPixmap
 from scraper import MapsScraper
 from database import DatabaseManager
-from wakepy import keep
+try:
+    from wakepy import keep
+except Exception:  # optional: GUI must start without wakepy
+    import contextlib
+    class _Keep:
+        @staticmethod
+        def running():
+            return contextlib.nullcontext()
+    keep = _Keep()
+import app_paths
 
 def get_resource_path(relative_path):
-    """Get absolute path to resource, works for dev and for PyInstaller bundle."""
-    if hasattr(sys, '_MEIPASS'):
-        base_path = sys._MEIPASS
-    else:
-        base_path = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(base_path, relative_path)
+    """Bundled read-only resource path (dev + PyInstaller)."""
+    return app_paths.resource_path(relative_path)
 
 def load_svg_pixmap(svg_filename, width=38, height=38):
     """Load vector SVG icon cleanly into a QPixmap."""
@@ -96,12 +101,12 @@ class ScraperThread(QThread):
     finished = Signal()
     error = Signal(str)
 
-    def __init__(self, queries, limit, headless=True):
+    def __init__(self, queries, limit, headless=True, db=None):
         super().__init__()
         self.queries = queries
         self.limit = limit
         self.headless = headless
-        self.scraper = MapsScraper()
+        self.scraper = MapsScraper(db=db)
         self.stop_event = None
 
     def stop(self):
@@ -514,7 +519,7 @@ class ModernMapsExtractor(QMainWindow):
         is_headless = True
         self.progress_detail.setText("Playwright engine starting up (high-speed background mode)...")
         
-        self.thread = ScraperThread(queries, self.limit_spin.value(), headless=is_headless)
+        self.thread = ScraperThread(queries, self.limit_spin.value(), headless=is_headless, db=self.db)
         self.thread.result_ready.connect(self.on_item_extracted)
         self.thread.finished.connect(self.on_finished)
         self.thread.error.connect(self.on_error)

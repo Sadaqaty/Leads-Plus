@@ -15,6 +15,8 @@ UninstallDisplayIcon={app}\icon.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -34,4 +36,4 @@ Name: "{group}\{cm:UninstallProgram,LeadPulse Enterprise Extractor}"; Filename: 
 Name: "{autodesktop}\LeadPulse Enterprise Extractor"; Filename: "{app}\LeadPulse.exe"; Tasks: desktopicon; IconFilename: "{app}\icon.ico"; IconIndex: 0
 
 [Run]
-Filename: "{app}\LeadPulse.exe"; Description: "{cm:LaunchProgram,LeadPulse Enterprise Extractor}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\LeadPulse.exe"; Description: "{cm:LaunchProgram,LeadPulse Enterprise Extractor}"; Flags: nowait postinstall skipifsilent runasoriginaluser
