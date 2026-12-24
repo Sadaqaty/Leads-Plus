@@ -1,0 +1,6 @@
+# Headless server / CLI core. No GUI libraries.
+playwright==1.55.0
+beautifulsoup4==4.14.3
+supabase>=2.0
+email-validator
+phonenumbers

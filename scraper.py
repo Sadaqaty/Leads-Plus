@@ -25,8 +25,11 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 class DeepCrawler:
-    def __init__(self, browser):
+    def __init__(self, browser, context=None):
         self.browser = browser
+        # Pages must come from the query context so deep crawl uses the
+        # same proxy/UA as Maps; browser.new_page() leaks the real IP.
+        self.context = context
         self.junk_patterns = [
             r'sentry.*\.io', r'wixpress\.com', r'example\.com', r'domain\.com', r'yourdomain\.com',
             r'mysite\.com', r'schema\.org', r'bootstrap', r'jquery', r'wordpress', r'github', r'gravatar',
@@ -98,7 +101,7 @@ class DeepCrawler:
         page = None
         try:
             # 1. Create lightweight page with resource interception & JS alert dismissal
-            page = await self.browser.new_page()
+            page = await (self.context or self.browser).new_page()
             page.on("dialog", lambda dialog: asyncio.create_task(dialog.dismiss()))
 
             async def _intercept(route):
@@ -154,7 +157,7 @@ class DeepCrawler:
                 if stop_event and stop_event.is_set(): break
                 sub_page = None
                 try:
-                    sub_page = await self.browser.new_page()
+                    sub_page = await (self.context or self.browser).new_page()
                     sub_page.on("dialog", lambda dialog: asyncio.create_task(dialog.dismiss()))
                     try:
                         await sub_page.route("**/*", _intercept)
@@ -449,6 +452,9 @@ def ensure_playwright_browsers():
         logger.warning(f"Bundled driver install error: {e}")
 
     # Method 2: sys.executable -m playwright install chromium
+    # (source installs only; frozen, sys.executable is this binary)
+    if getattr(sys, "frozen", False):
+        return False
     try:
         res = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False, capture_output=True, text=True)
         if res.returncode == 0:
@@ -924,7 +930,7 @@ class ProxyManager:
 
         # Fallback to environment variables
         if not self.proxies:
-            env_proxy = os.getenv("PROXIES", "") or os.getenv("HTTP_PROXY", "") or os.getenv("HTTPS_PROXY", "")
+            env_proxy = os.getenv("PROXIES", "")
             if env_proxy:
                 for p in env_proxy.split(","):
                     parsed = self.parse_proxy(p.strip())
@@ -944,14 +950,18 @@ class ProxyManager:
                 except Exception:
                     pass
 
-        # Live fetch from ProxyScrape API if enabled and no custom proxy supplied
+        # Live fetch from ProxyScrape API if enabled and no custom proxy supplied.
+        # LEADPULSE_NO_BUILTIN_PROXIES=1 disables live fetch + hardcoded pool
+        # (direct connection unless a proxy is explicitly configured).
+        if os.getenv("LEADPULSE_NO_BUILTIN_PROXIES") == "1":
+            fetch_live = False
         if not self.proxies and fetch_live:
             fetched = self._fetch_proxyscrape_api()
             if fetched:
                 self.proxies.extend(fetched)
 
         # Final Fallback to Built-in High Quality Proxy List
-        if not self.proxies:
+        if not self.proxies and fetch_live:
             logger.info("Initializing ProxyManager with built-in high quality proxy pool...")
             for raw_p in HARDCODED_FALLBACK_PROXIES:
                 parsed = self.parse_proxy(raw_p)
@@ -1036,12 +1046,13 @@ class ProxyManager:
             logger.warning(f"Marked proxy as unhealthy: {proxy['server']}")
 
 class MapsScraper:
-    def __init__(self, proxy_list=None, proxy_file=None, no_proxy=False):
+    def __init__(self, proxy_list=None, proxy_file=None, no_proxy=False, db=None):
         self.results = []
         self.dropped_places = 0
         self.dedup_degraded = False
-        self.db = DatabaseManager()
+        self.db = db if db is not None else DatabaseManager()
         self.proxy_manager = ProxyManager(proxy_list=proxy_list, proxy_file=proxy_file, no_proxy=no_proxy)
+        self._proxy_args = (proxy_list, proxy_file, no_proxy)
 
     async def _stealth_delay(self, min_sec=1.2, max_sec=2.8):
         """Randomized humanized jitter delay to prevent rate-limiting."""
@@ -1102,8 +1113,12 @@ class MapsScraper:
         if isinstance(queries, str):
             queries = [queries]
 
-        if proxy_list or proxy_file or no_proxy:
-            self.proxy_manager = ProxyManager(proxy_list=proxy_list, proxy_file=proxy_file, no_proxy=no_proxy)
+        # Only rebuild the proxy pool if scrape-time args differ from the
+        # constructor's; rebuilding re-fetches live proxies for nothing.
+        if (proxy_list, proxy_file, no_proxy) != getattr(self, "_proxy_args", (None, None, False)):
+            if proxy_list or proxy_file or no_proxy:
+                self.proxy_manager = ProxyManager(proxy_list=proxy_list, proxy_file=proxy_file, no_proxy=no_proxy)
+                self._proxy_args = (proxy_list, proxy_file, no_proxy)
 
         chromium_args = [
             '--disable-dev-shm-usage',
@@ -1148,361 +1163,376 @@ class MapsScraper:
 
             self.browser = browser
 
-            for q_idx, query in enumerate(queries, 1):
-                if stop_event and stop_event.is_set():
-                    break
-                if checkpoint and checkpoint.is_completed(query):
-                    logger.info(f"⏩ Skipping checkpoint-completed query [{q_idx}/{len(queries)}]: {query}")
-                    continue
-                if retry_store and not retry_store.is_due(query):
-                    logger.info(f"⏳ Skipping query in retry backoff [{q_idx}/{len(queries)}]: {query}")
-                    continue
-                query_dropped_start = self.dropped_places
-                feed_seen = False
-                technical_error = None
-                    
-                # Re-launch browser if it died or disconnected unexpectedly during previous queries
-                if not browser or not browser.is_connected():
-                    logger.warning("Browser instance was closed or disconnected. Re-launching Playwright Chromium...")
-                    try:
-                        browser = await p.chromium.launch(headless=headless, args=chromium_args)
-                        self.browser = browser
-                    except Exception as relaunch_err:
-                        logger.error(f"Failed to relaunch browser: {relaunch_err}")
-                        await asyncio.sleep(3)
-                        continue
-
-                logger.info(f"Processing query [{q_idx}/{len(queries)}]: {query}")
-                search_url = f"https://www.google.com/maps/search/{quote(query)}?hl=en"
-
-                page = None
-                context = None
-                nav_success = False
-
-                # Navigation retry loop with dynamic proxy fallback & Direct IP fallback
-                for nav_attempt in range(1, 4):
-                    current_proxy = self.proxy_manager.get_next_proxy() if nav_attempt < 3 else None
-                    if current_proxy:
-                        logger.info(f"🌐 Rotating stealth proxy (attempt {nav_attempt}/3): {current_proxy['server']}")
-                    else:
-                        logger.info(f"🌐 Using Direct IP Connection for query '{query}'...")
-
-                    ua = random.choice(USER_AGENTS)
-                    context_kwargs = {
-                        "user_agent": ua,
-                        "viewport": {"width": 1920, "height": 1080},
-                        "locale": "en-US",
-                        "extra_http_headers": {
-                            "Accept-Language": "en-US,en;q=0.9"
-                        }
-                    }
-                    if current_proxy:
-                        proxy_cfg = {"server": current_proxy["server"]}
-                        if "username" in current_proxy and "password" in current_proxy:
-                            proxy_cfg["username"] = current_proxy["username"]
-                            proxy_cfg["password"] = current_proxy["password"]
-                        context_kwargs["proxy"] = proxy_cfg
-
-                    try:
-                        context = await browser.new_context(**context_kwargs)
-                        await context.add_init_script(STEALTH_JS)
-                        page = await context.new_page()
-                        
-                        # Aggressively block non-essential media & stylesheets to drop RAM & CPU usage by ~80%
-                        async def _block_heavy_resources(route):
-                            if route.request.resource_type in ["image", "media", "font", "stylesheet"]:
-                                await route.abort()
-                            else:
-                                await route.continue_()
-
-                        try:
-                            await page.route("**/*", _block_heavy_resources)
-                        except Exception:
-                            pass
-
-                        await self._navigate_with_retry(page, search_url, max_retries=1, timeout=20000, current_proxy=current_proxy)
-                        nav_success = True
-                        break
-                    except Exception as e:
-                        logger.warning(f"Query navigation attempt {nav_attempt} failed: {e}")
-                        if context:
-                            try:
-                                await context.close()
-                            except Exception:
-                                pass
-                            context = None
-
-                if not nav_success or not page:
-                    logger.error(f"Error executing query '{query}': All navigation attempts failed.")
-                    if retry_store:
-                        outcome = retry_store.record_failure(query, "All navigation attempts failed")
-                        logger.warning(f"Query kept in queue ({outcome}, attempt {retry_store.attempts(query)}): {query}")
-                        if outcome == "dead_letter" and query_file:
-                            self._remove_completed_query_from_file(query_file, query)
-                    continue
-
-                await self._stealth_delay(1.5, 3.0)
-
-                # Automatically dismiss Google cookie consent overlay if present
-                try:
-                    consent_btn = await page.query_selector('button[aria-label*="Accept all"], button[aria-label*="I agree"], form[action*="consent"] button, button[aria-label*="Reject all"]')
-                    if consent_btn:
-                        await consent_btn.click()
-                        await page.wait_for_timeout(1000)
-                except Exception:
-                    pass
-
-                # Fallback fill search box if direct URL did not trigger search
-                try:
-                    search_input = await page.query_selector('input#searchboxinput, input.searchboxinput, input[name="q"], input[aria-label*="Search"]')
-                    if search_input and not (await page.query_selector('div[role="feed"], a[href*="/maps/place/"]')):
-                        await search_input.fill(query)
-                        await page.keyboard.press("Enter")
-                        await page.wait_for_timeout(3000)
-                except Exception:
-                    pass
-
-                # Wait for search result feed or place links
-                try:
-                    await page.wait_for_selector('div[role="feed"], a[href*="/maps/place/"]', timeout=15000)
-                except Exception as wait_err:
-                    logger.warning(f"Wait for feed selector timed out ({wait_err}), proceeding with DOM extraction...")
-
-                scraped_count = 0
-                previous_height = 0
-                stuck_counter = 0
-                seen_place_urls = set()
-                target_limit = float('inf') if (total_results is None or total_results <= 0) else total_results
-                display_limit = "UNLIMITED" if target_limit == float('inf') else target_limit
-
-                no_new_item_streak = 0
-
-                while scraped_count < target_limit:
+            try:
+                for q_idx, query in enumerate(queries, 1):
                     if stop_event and stop_event.is_set():
                         break
+                    if checkpoint and checkpoint.is_completed(query):
+                        logger.info(f"⏩ Skipping checkpoint-completed query [{q_idx}/{len(queries)}]: {query}")
+                        continue
+                    if retry_store and not retry_store.is_due(query):
+                        logger.info(f"⏳ Skipping query in retry backoff [{q_idx}/{len(queries)}]: {query}")
+                        continue
+                    query_dropped_start = self.dropped_places
+                    feed_seen = False
+                    technical_error = None
+                    
+                    # Re-launch browser if it died or disconnected unexpectedly during previous queries
+                    if not browser or not browser.is_connected():
+                        logger.warning("Browser instance was closed or disconnected. Re-launching Playwright Chromium...")
+                        try:
+                            browser = await p.chromium.launch(headless=headless, args=chromium_args)
+                            self.browser = browser
+                        except Exception as relaunch_err:
+                            logger.error(f"Failed to relaunch browser: {relaunch_err}")
+                            await asyncio.sleep(3)
+                            continue
 
-                    # Check for Google Maps "You've reached the end of the list" end banner
-                    end_banner = await page.query_selector(
-                        'span.Hvt42d, div.PbV8W, p.fontBodyMedium:has-text("end of the list"), '
-                        'span:has-text("reached the end"), div:has-text("You\'ve reached the end of the list")'
-                    )
-                    if end_banner:
-                        logger.info(f"🏁 Reached absolute end of Google Maps search results for query '{query}' ({scraped_count} leads total).")
-                        break
+                    logger.info(f"Processing query [{q_idx}/{len(queries)}]: {query}")
+                    search_url = f"https://www.google.com/maps/search/{quote(query)}?hl=en"
 
-                    # Find place links in results list
-                    elements = await page.query_selector_all('a[href*="/maps/place/"]')
-                    if elements:
-                        feed_seen = True
-                    new_items_found = False
+                    page = None
+                    context = None
+                    nav_success = False
 
-                    for elem in elements:
-                        if scraped_count >= target_limit:
+                    # Navigation retry loop with dynamic proxy fallback & Direct IP fallback
+                    for nav_attempt in range(1, 4):
+                        current_proxy = self.proxy_manager.get_next_proxy() if nav_attempt < 3 else None
+                        if current_proxy:
+                            logger.info(f"🌐 Rotating stealth proxy (attempt {nav_attempt}/3): {current_proxy['server']}")
+                        else:
+                            logger.info(f"🌐 Using Direct IP Connection for query '{query}'...")
+
+                        ua = random.choice(USER_AGENTS)
+                        context_kwargs = {
+                            "user_agent": ua,
+                            "viewport": {"width": 1920, "height": 1080},
+                            "locale": "en-US",
+                            "extra_http_headers": {
+                                "Accept-Language": "en-US,en;q=0.9"
+                            }
+                        }
+                        if current_proxy:
+                            proxy_cfg = {"server": current_proxy["server"]}
+                            if "username" in current_proxy and "password" in current_proxy:
+                                proxy_cfg["username"] = current_proxy["username"]
+                                proxy_cfg["password"] = current_proxy["password"]
+                            context_kwargs["proxy"] = proxy_cfg
+
+                        try:
+                            context = await browser.new_context(**context_kwargs)
+                            await context.add_init_script(STEALTH_JS)
+                            page = await context.new_page()
+                        
+                            # Aggressively block non-essential media & stylesheets to drop RAM & CPU usage by ~80%
+                            async def _block_heavy_resources(route):
+                                if route.request.resource_type in ["image", "media", "font", "stylesheet"]:
+                                    await route.abort()
+                                else:
+                                    await route.continue_()
+
+                            try:
+                                await page.route("**/*", _block_heavy_resources)
+                            except Exception:
+                                pass
+
+                            await self._navigate_with_retry(page, search_url, max_retries=1, timeout=20000, current_proxy=current_proxy)
+                            nav_success = True
                             break
+                        except Exception as e:
+                            logger.warning(f"Query navigation attempt {nav_attempt} failed: {e}")
+                            if context:
+                                try:
+                                    await context.close()
+                                except Exception:
+                                    pass
+                                context = None
+
+                    if not nav_success or not page:
+                        logger.error(f"Error executing query '{query}': All navigation attempts failed.")
+                        if retry_store:
+                            outcome = retry_store.record_failure(query, "All navigation attempts failed")
+                            logger.warning(f"Query kept in queue ({outcome}, attempt {retry_store.attempts(query)}): {query}")
+                            if outcome == "dead_letter" and query_file:
+                                self._remove_completed_query_from_file(query_file, query)
+                        continue
+
+                    await self._stealth_delay(1.5, 3.0)
+
+                    # Automatically dismiss Google cookie consent overlay if present
+                    try:
+                        consent_btn = await page.query_selector('button[aria-label*="Accept all"], button[aria-label*="I agree"], form[action*="consent"] button, button[aria-label*="Reject all"]')
+                        if consent_btn:
+                            await consent_btn.click()
+                            await page.wait_for_timeout(1000)
+                    except Exception:
+                        pass
+
+                    # Fallback fill search box if direct URL did not trigger search
+                    try:
+                        search_input = await page.query_selector('input#searchboxinput, input.searchboxinput, input[name="q"], input[aria-label*="Search"]')
+                        if search_input and not (await page.query_selector('div[role="feed"], a[href*="/maps/place/"]')):
+                            await search_input.fill(query)
+                            await page.keyboard.press("Enter")
+                            await page.wait_for_timeout(3000)
+                    except Exception:
+                        pass
+
+                    # Wait for search result feed or place links
+                    try:
+                        await page.wait_for_selector('div[role="feed"], a[href*="/maps/place/"]', timeout=15000)
+                    except Exception as wait_err:
+                        logger.warning(f"Wait for feed selector timed out ({wait_err}), proceeding with DOM extraction...")
+
+                    scraped_count = 0
+                    previous_height = 0
+                    stuck_counter = 0
+                    seen_place_urls = set()
+                    target_limit = float('inf') if (total_results is None or total_results <= 0) else total_results
+                    display_limit = "UNLIMITED" if target_limit == float('inf') else target_limit
+
+                    no_new_item_streak = 0
+
+                    while scraped_count < target_limit:
                         if stop_event and stop_event.is_set():
                             break
 
-                        detail_page = None
-                        try:
-                            place_url = await elem.get_attribute("href")
-                            if not place_url or place_url in seen_place_urls:
-                                continue
-
-                            seen_place_urls.add(place_url)
-
-                            # Fast pre-extraction of place_id from URL string to skip existing leads instantly (0ms)
-                            extracted_pid = None
-                            if "!1s" in place_url:
-                                extracted_pid = place_url.split("!1s")[1].split("!")[0]
-                            elif "place/" in place_url:
-                                extracted_pid = place_url.split("place/")[1].split("/")[0]
-
-                            if extracted_pid and extracted_pid in self.existing_place_ids:
-                                logger.info(f"⏩ Skipping already extracted lead (Place ID: {extracted_pid})")
-                                continue
-
-                            new_items_found = True
-
-                            # Force English parameter on place URL
-                            if "hl=" in place_url:
-                                place_url = re.sub(r'hl=[a-zA-Z\-]+', 'hl=en', place_url)
-                            else:
-                                place_url += "&hl=en" if "?" in place_url else "?hl=en"
-
-                            place_timer = PlaceTimer()
-                            # Open place detail view inside stealth context safely
-                            detail_page = await context.new_page()
-                            await self._navigate_with_retry(detail_page, place_url, max_retries=2, timeout=15000, current_proxy=current_proxy)
-                            await self._stealth_delay(0.8, 1.8)
-
-                            place_timer.mark("open")
-                            item = await self._parse_place_details(detail_page, query)
-                            place_timer.mark("parse")
-                            if item:
-                                resolved_name, name_status = resolve_place_name(
-                                    item.get("name"), item.get("link") or place_url)
-                                if name_status != "ok":
-                                    logger.warning(f"Placeholder name ({name_status}) for {place_url}: {resolved_name}")
-                                    item["name"] = resolved_name
-                                item["name_status"] = name_status
-
-                            if item and item.get("place_id") != "N/A" and item.get("name") != "N/A":
-                                # Deep web crawl if website is present
-                                website = item.get("website", "N/A")
-                                contacts = []
-                                emails = set()
-                                phones = set()
-                                socials = {}
-
-                                if website != "N/A" and website.startswith("http"):
-                                    logger.info(f"Deep crawling website: {website}")
-                                    crawler = DeepCrawler(browser)
-                                    try:
-                                        crawl_budget = max(1.0, min(12.0, place_timer.remaining_s()))
-                                        contacts, emails, phones, socials = await asyncio.wait_for(
-                                            crawler.crawl_site(website, stop_event=stop_event, address=item.get("address"), query=query),
-                                            timeout=crawl_budget
-                                        )
-                                    except asyncio.TimeoutError:
-                                        logger.warning(f"⏰ Deep crawl hard deadline reached (12s limit) for website: {website}. Skipping to save time.")
-                                        contacts, emails, phones, socials = [], set(), set(), {}
-                                    except Exception as crawl_err:
-                                        logger.warning(f"Deep crawl exception for {website}: {crawl_err}")
-                                        contacts, emails, phones, socials = [], set(), set(), {}
-
-                                # Enrich item with deep crawl results.
-                                # Keep every valid email (comma-joined, as
-                                # the DB merge expects) instead of only
-                                # the first; contacts_count is set below
-                                # from real contacts, not the email count.
-                                if emails:
-                                    item["email"] = ", ".join(sorted(emails))
-                                if phones and item.get("phone") == "N/A":
-                                    item["phone"] = list(phones)[0]
-                                    
-                                for s_name, s_url in socials.items():
-                                    if item.get(s_name) == "N/A":
-                                        item[s_name] = s_url
-
-                                place_timer.mark("deep_crawl")
-                                # Contacts: team members + business/owner
-                                # contact derived from collected fields.
-                                contacts = derive_contacts(item, contacts)
-                                item["contacts_count"] = len(contacts)
-                                # Save Lead directly to Supabase & local SQLite
-                                self.db.insert_lead(item)
-                                place_timer.mark("save")
-                                logger.info(f"⏱️ Place timing {item.get('name')}: {place_timer.summary()}")
-                                if item.get("place_id") and item["place_id"] != "N/A":
-                                    self.existing_place_ids.add(item["place_id"])
-
-                                # Save contacts in a single bulk operation
-                                # (local always; anon insert-only sync;
-                                # placeholder-lead contacts stay local).
-                                if contacts:
-                                    self.db.insert_contacts(contacts)
-
-                                scraped_count += 1
-                                logger.info(f"Successfully extracted [{scraped_count}/{display_limit}]: {item.get('name')}")
-
-                                if callback:
-                                    meta = {
-                                        "query_idx": q_idx,
-                                        "total_queries": len(queries),
-                                        "query_name": query,
-                                        "current_count": scraped_count,
-                                        "max_results": display_limit
-                                    }
-                                    await callback(item, meta)
-
-                                if scraped_count % 10 == 0:
-                                    gc.collect()
-
-                                # Humanized jitter pause between extractions
-                                await self._stealth_delay(0.6, 1.4)
-
-                        except Exception as elem_err:
-                            self.dropped_places += 1
-                            logger.warning(
-                                f"Error parsing place item (dropped #{self.dropped_places}): {elem_err}",
-                                exc_info=True,
-                            )
-                        finally:
-                            if detail_page:
-                                try:
-                                    await detail_page.close()
-                                except Exception:
-                                    pass
-
-                    if new_items_found:
-                        no_new_item_streak = 0
-                    else:
-                        no_new_item_streak += 1
-
-                    if no_new_item_streak >= 4:
-                        logger.info(f"No new leads found after 4 scroll attempts for query '{query}'. Moving to next query.")
-                        break
-
-                    # Scroll feed to load more places
-                    feed = await page.query_selector('div[role="feed"]')
-                    if feed:
-                        current_height = await feed.evaluate("node => node.scrollHeight")
-                        await feed.evaluate("node => node.scrollBy(0, 1000)")
-                        await self._stealth_delay(1.5, 2.5)
-
-                        if current_height == previous_height and not new_items_found:
-                            stuck_counter += 1
-                            if stuck_counter >= 4:
-                                logger.info(f"End of feed reached or no new results for query '{query}'. Moving to next query.")
-                                break
-                        else:
-                            stuck_counter = 0
-                        previous_height = current_height
-                    else:
-                        stuck_counter += 1
-                        if stuck_counter >= 3:
-                            technical_error = "No search feed found"
-                            logger.warning(f"No search feed found on page for query '{query}'. Moving to next query.")
+                        # Check for Google Maps "You've reached the end of the list" end banner
+                        end_banner = await page.query_selector(
+                            'span.Hvt42d, div.PbV8W, p.fontBodyMedium:has-text("end of the list"), '
+                            'span:has-text("reached the end"), div:has-text("You\'ve reached the end of the list")'
+                        )
+                        if end_banner:
+                            logger.info(f"🏁 Reached absolute end of Google Maps search results for query '{query}' ({scraped_count} leads total).")
                             break
-                        await self._stealth_delay(1.5, 2.5)
 
-                if page:
-                    try:
-                        await page.close()
-                    except Exception:
-                        pass
-                if context:
-                    try:
-                        await context.close()
-                    except Exception:
-                        pass
-                gc.collect()
+                        # Find place links in results list
+                        elements = await page.query_selector_all('a[href*="/maps/place/"]')
+                        if elements:
+                            feed_seen = True
+                        new_items_found = False
 
-                dropped_this_query = self.dropped_places - query_dropped_start
-                outcome = classify_query_outcome(scraped_count, feed_seen, technical_error)
-                logger.info(
-                    f"Query summary '{query}': outcome={outcome} stored={scraped_count} "
-                    f"dropped={dropped_this_query} dedup_degraded={self.dedup_degraded}"
-                )
-                if outcome == "technical_failure":
-                    # Never auto-remove a technically-failed query.
-                    if retry_store:
-                        state = retry_store.record_failure(query, technical_error or "technical failure")
-                        logger.warning(f"Query kept in queue ({state}, attempt {retry_store.attempts(query)}): {query}")
-                        if state == "dead_letter" and query_file:
+                        for elem in elements:
+                            if scraped_count >= target_limit:
+                                break
+                            if stop_event and stop_event.is_set():
+                                break
+
+                            detail_page = None
+                            try:
+                                place_url = await elem.get_attribute("href")
+                                if not place_url or place_url in seen_place_urls:
+                                    continue
+
+                                seen_place_urls.add(place_url)
+
+                                # Fast pre-extraction of place_id from URL string to skip existing leads instantly (0ms)
+                                extracted_pid = None
+                                if "!1s" in place_url:
+                                    extracted_pid = place_url.split("!1s")[1].split("!")[0]
+                                elif "place/" in place_url:
+                                    extracted_pid = place_url.split("place/")[1].split("/")[0]
+
+                                if extracted_pid and extracted_pid in self.existing_place_ids:
+                                    logger.info(f"⏩ Skipping already extracted lead (Place ID: {extracted_pid})")
+                                    continue
+
+                                new_items_found = True
+
+                                # Force English parameter on place URL
+                                if "hl=" in place_url:
+                                    place_url = re.sub(r'hl=[a-zA-Z\-]+', 'hl=en', place_url)
+                                else:
+                                    place_url += "&hl=en" if "?" in place_url else "?hl=en"
+
+                                place_timer = PlaceTimer()
+                                # Open place detail view inside stealth context safely
+                                detail_page = await context.new_page()
+                                await self._navigate_with_retry(detail_page, place_url, max_retries=2, timeout=15000, current_proxy=current_proxy)
+                                await self._stealth_delay(0.8, 1.8)
+
+                                place_timer.mark("open")
+                                item = await self._parse_place_details(detail_page, query)
+                                place_timer.mark("parse")
+                                if item:
+                                    resolved_name, name_status = resolve_place_name(
+                                        item.get("name"), item.get("link") or place_url)
+                                    if name_status != "ok":
+                                        logger.warning(f"Placeholder name ({name_status}) for {place_url}: {resolved_name}")
+                                        item["name"] = resolved_name
+                                    item["name_status"] = name_status
+
+                                if not item or item.get("place_id") in (None, "N/A") or item.get("name") in (None, "N/A"):
+                                    self.dropped_places += 1
+                                    logger.warning(
+                                        f"Dropping invalid place item (dropped #{self.dropped_places}): "
+                                        f"place_id={item.get('place_id') if item else None} "
+                                        f"name={item.get('name') if item else None} url={place_url}")
+                                else:
+                                    # Deep web crawl if website is present
+                                    website = item.get("website", "N/A")
+                                    contacts = []
+                                    emails = set()
+                                    phones = set()
+                                    socials = {}
+
+                                    if website != "N/A" and website.startswith("http"):
+                                        logger.info(f"Deep crawling website: {website}")
+                                        crawler = DeepCrawler(browser, context=context)
+                                        try:
+                                            crawl_budget = max(1.0, min(12.0, place_timer.remaining_s()))
+                                            contacts, emails, phones, socials = await asyncio.wait_for(
+                                                crawler.crawl_site(website, stop_event=stop_event, address=item.get("address"), query=query),
+                                                timeout=crawl_budget
+                                            )
+                                        except asyncio.TimeoutError:
+                                            logger.warning(f"⏰ Deep crawl hard deadline reached (12s limit) for website: {website}. Skipping to save time.")
+                                            contacts, emails, phones, socials = [], set(), set(), {}
+                                        except Exception as crawl_err:
+                                            logger.warning(f"Deep crawl exception for {website}: {crawl_err}")
+                                            contacts, emails, phones, socials = [], set(), set(), {}
+
+                                    # Enrich item with deep crawl results.
+                                    # Keep every valid email (comma-joined, as
+                                    # the DB merge expects) instead of only
+                                    # the first; contacts_count is set below
+                                    # from real contacts, not the email count.
+                                    if emails:
+                                        item["email"] = ", ".join(sorted(emails))
+                                    if phones and item.get("phone") == "N/A":
+                                        item["phone"] = list(phones)[0]
+                                    
+                                    for s_name, s_url in socials.items():
+                                        if item.get(s_name) == "N/A":
+                                            item[s_name] = s_url
+
+                                    place_timer.mark("deep_crawl")
+                                    # Contacts: team members + business/owner
+                                    # contact derived from collected fields.
+                                    contacts = derive_contacts(item, contacts)
+                                    item["contacts_count"] = len(contacts)
+                                    # Save Lead directly to Supabase & local SQLite.
+                                    # Failed local persist must not count as
+                                    # stored (query would retire = silent loss).
+                                    if not self.db.insert_lead(item):
+                                        self.dropped_places += 1
+                                        logger.error(
+                                            f"Local persist FAILED for {item.get('name')} "
+                                            f"(dropped #{self.dropped_places}); not counting as stored.")
+                                        continue
+                                    place_timer.mark("save")
+                                    logger.info(f"⏱️ Place timing {item.get('name')}: {place_timer.summary()}")
+                                    if item.get("place_id") and item["place_id"] != "N/A":
+                                        self.existing_place_ids.add(item["place_id"])
+
+                                    # Save contacts in a single bulk operation
+                                    # (local always; anon insert-only sync;
+                                    # placeholder-lead contacts stay local).
+                                    if contacts:
+                                        self.db.insert_contacts(contacts)
+
+                                    scraped_count += 1
+                                    logger.info(f"Successfully extracted [{scraped_count}/{display_limit}]: {item.get('name')}")
+
+                                    if callback:
+                                        meta = {
+                                            "query_idx": q_idx,
+                                            "total_queries": len(queries),
+                                            "query_name": query,
+                                            "current_count": scraped_count,
+                                            "max_results": display_limit
+                                        }
+                                        await callback(item, meta)
+
+                                    if scraped_count % 10 == 0:
+                                        gc.collect()
+
+                                    # Humanized jitter pause between extractions
+                                    await self._stealth_delay(0.6, 1.4)
+
+                            except Exception as elem_err:
+                                self.dropped_places += 1
+                                logger.warning(
+                                    f"Error parsing place item (dropped #{self.dropped_places}): {elem_err}",
+                                    exc_info=True,
+                                )
+                            finally:
+                                if detail_page:
+                                    try:
+                                        await detail_page.close()
+                                    except Exception:
+                                        pass
+
+                        if new_items_found:
+                            no_new_item_streak = 0
+                        else:
+                            no_new_item_streak += 1
+
+                        if no_new_item_streak >= 4:
+                            logger.info(f"No new leads found after 4 scroll attempts for query '{query}'. Moving to next query.")
+                            break
+
+                        # Scroll feed to load more places
+                        feed = await page.query_selector('div[role="feed"]')
+                        if feed:
+                            current_height = await feed.evaluate("node => node.scrollHeight")
+                            await feed.evaluate("node => node.scrollBy(0, 1000)")
+                            await self._stealth_delay(1.5, 2.5)
+
+                            if current_height == previous_height and not new_items_found:
+                                stuck_counter += 1
+                                if stuck_counter >= 4:
+                                    logger.info(f"End of feed reached or no new results for query '{query}'. Moving to next query.")
+                                    break
+                            else:
+                                stuck_counter = 0
+                            previous_height = current_height
+                        else:
+                            stuck_counter += 1
+                            if stuck_counter >= 3:
+                                technical_error = "No search feed found"
+                                logger.warning(f"No search feed found on page for query '{query}'. Moving to next query.")
+                                break
+                            await self._stealth_delay(1.5, 2.5)
+
+                    if page:
+                        try:
+                            await page.close()
+                        except Exception:
+                            pass
+                    if context:
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                    gc.collect()
+
+                    dropped_this_query = self.dropped_places - query_dropped_start
+                    outcome = classify_query_outcome(scraped_count, feed_seen, technical_error, dropped=dropped_this_query)
+                    logger.info(
+                        f"Query summary '{query}': outcome={outcome} stored={scraped_count} "
+                        f"dropped={dropped_this_query} dedup_degraded={self.dedup_degraded}"
+                    )
+                    if outcome == "technical_failure":
+                        # Never auto-remove a technically-failed query.
+                        if retry_store:
+                            state = retry_store.record_failure(query, technical_error or "technical failure")
+                            logger.warning(f"Query kept in queue ({state}, attempt {retry_store.attempts(query)}): {query}")
+                            if state == "dead_letter" and query_file:
+                                self._remove_completed_query_from_file(query_file, query)
+                    else:
+                        if retry_store:
+                            retry_store.record_success(query)
+                        if checkpoint:
+                            checkpoint.mark_completed(query, index=q_idx)
+                        if query_file:
                             self._remove_completed_query_from_file(query_file, query)
-                else:
-                    if retry_store:
-                        retry_store.record_success(query)
-                    if checkpoint:
-                        checkpoint.mark_completed(query, index=q_idx)
-                    if query_file:
-                        self._remove_completed_query_from_file(query_file, query)
 
-            try:
-                await browser.close()
-            except Exception:
-                pass
+            finally:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
     async def _parse_place_details(self, page, query):
         item = {

@@ -13,7 +13,7 @@ STANDARD_COLUMNS = [
     "first_review", "website", "phone", "can_claim", "email", "contacts_count", 
     "linkedin", "twitter", "facebook", "youtube", "instagram", "owner_name", 
     "owner_profile_link", "main_category", "categories", "workday_timing", 
-    "is_temporarily_closed", "address", "review_keywords", "link"
+    "is_temporarily_closed", "address", "latitude", "longitude", "review_keywords", "link"
 ]
 
 def combine_csvs(directory=None, output_filename="mega_combined_leads.csv"):
@@ -42,7 +42,7 @@ def combine_csvs(directory=None, output_filename="mega_combined_leads.csv"):
     for filepath in sorted(all_csv_files):
         filename = os.path.basename(filepath)
         try:
-            with open(filepath, "r", encoding="utf-8", errors="ignore") as fp:
+            with open(filepath, "r", encoding="utf-8-sig", errors="ignore") as fp:
                 reader = csv.DictReader(fp)
                 file_count = 0
                 file_dups = 0
@@ -90,7 +90,7 @@ def combine_csvs(directory=None, output_filename="mega_combined_leads.csv"):
     # Write output mega CSV
     logger.info(f"Writing {len(combined_rows)} unique records to mega CSV: {output_path}")
     try:
-        with open(output_path, "w", encoding="utf-8", newline="") as fp:
+        with open(output_path, "w", encoding="utf-8-sig", newline="") as fp:
             writer = csv.DictWriter(fp, fieldnames=STANDARD_COLUMNS)
             writer.writeheader()
             writer.writerows(combined_rows)

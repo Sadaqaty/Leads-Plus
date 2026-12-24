@@ -4,7 +4,12 @@ import time
 import sqlite3
 import logging
 import traceback
-from supabase import create_client, Client
+from contextlib import closing
+try:
+    from supabase import create_client
+except Exception:  # supabase is optional: local-only mode must still run
+    create_client = None
+import app_paths
 from reliability import CONTACT_FIELDS, dedupe_contacts, derive_contacts, resolve_place_name
 
 logger = logging.getLogger(__name__)
@@ -75,13 +80,11 @@ def load_supabase_config(base_dir, config_paths=None):
     anon_key = os.getenv("SUPABASE_KEY", "")
 
     if config_paths is None:
-        config_paths = [
-            os.path.join(base_dir, "config.env"),
-            os.path.join(os.getcwd(), "config.env"),
-            os.path.expanduser("~/config.env"),
-        ]
-        if hasattr(sys, "_MEIPASS"):
-            config_paths.append(os.path.join(sys._MEIPASS, "config.env"))
+        # Operator config (cwd / exe dir / data dir) beats bundled config.
+        config_paths = app_paths.config_search_paths()
+        legacy = os.path.join(base_dir, "config.env") if base_dir else None
+        if legacy and legacy not in config_paths:
+            config_paths.insert(0, legacy)
 
     for config_path in config_paths:
         if not os.path.exists(config_path):
@@ -92,7 +95,7 @@ def load_supabase_config(base_dir, config_paths=None):
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                k, v = k.strip(), v.strip()
+                k, v = k.strip(), v.strip().strip('\"\'')
                 if k == "SUPABASE_URL" and not url:
                     url = v
                 elif k in ("SUPABASE_SERVICE_KEY", "SUPABASE_SERVICE_ROLE_KEY") and not service_key:
@@ -112,15 +115,17 @@ class DatabaseManager:
     Supports both remote Supabase cloud storage (primary) and local SQLite fallback.
     """
     def __init__(self, db_path=None):
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        self.db_path = os.path.abspath(db_path) if db_path else os.path.join(base_dir, "leads.db")
+        base_dir = app_paths.exe_dir()
+        # Writable state never lives in the PyInstaller bundle/temp dir.
+        self.db_path = os.path.abspath(db_path) if db_path else app_paths.default_db_path()
+        os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
         
         # Load Supabase credentials from env or local config.env.
         # Default: anon insert-only. Service key optional, owner-only.
         self.supabase_url, self.supabase_key, self.supabase_key_kind = \
             load_supabase_config(base_dir)
 
-        self.supabase: Client = None
+        self.supabase = None
         self.is_supabase_connected = False
         # True when existing place-ID load failed: dedup is degraded and
         # must be reported loudly instead of silently treating DB as empty.
@@ -128,7 +133,9 @@ class DatabaseManager:
         self._anon_mode_logged = False
         
         # Try initializing Supabase client
-        if self.supabase_url and self.supabase_key and "your-project-id" not in self.supabase_url:
+        if create_client is None and self.supabase_url and self.supabase_key:
+            logger.warning("supabase package not installed; running local-only (SQLite).")
+        if create_client is not None and self.supabase_url and self.supabase_key and "your-project-id" not in self.supabase_url:
             try:
                 self.supabase = create_client(self.supabase_url, self.supabase_key)
                 self.is_supabase_connected = True
@@ -160,9 +167,17 @@ class DatabaseManager:
                 "local ID fallback active"
             )
 
+    def _connect(self):
+        # WAL + busy timeout: several server workers may share one DB file.
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
     def _init_local_db(self):
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(self._connect()) as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS leads (
@@ -431,7 +446,7 @@ class DatabaseManager:
                 )
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(self._connect()) as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT place_id FROM leads WHERE place_id IS NOT NULL AND place_id != 'N/A'")
                 rows = cursor.fetchall()
@@ -445,7 +460,7 @@ class DatabaseManager:
 
     def _insert_lead_local(self, lead_data, fields, place_id):
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(self._connect()) as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM leads WHERE place_id = ?", (place_id,))
                 existing = cursor.fetchone()
@@ -520,7 +535,7 @@ class DatabaseManager:
 
         placeholder_place_ids = set()
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(self._connect()) as conn:
                 cursor = conn.cursor()
                 placeholders = ", ".join(["?"] * len(CONTACT_FIELDS))
                 columns = ", ".join(CONTACT_FIELDS)
@@ -593,7 +608,7 @@ class DatabaseManager:
     def get_contacts(self, lead_place_id=None):
         """Local contacts (all, or for one lead), newest last."""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(self._connect()) as conn:
                 conn.row_factory = sqlite3.Row
                 if lead_place_id:
                     rows = conn.execute(
@@ -627,7 +642,7 @@ class DatabaseManager:
 
         # SQLite Fallback
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(self._connect()) as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT COUNT(*) FROM leads")
                 total_leads = cursor.fetchone()[0]
@@ -650,7 +665,7 @@ class DatabaseManager:
         """Export all leads stored in local SQLite database to CSV."""
         import csv
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(self._connect()) as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM leads ORDER BY id DESC")

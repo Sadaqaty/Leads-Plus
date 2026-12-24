@@ -1,88 +1,73 @@
-import os
-import sys
-import subprocess
+"""Build LeadPulse binaries from a clean checkout.
+
+    python build_exe.py --server              # onedir console, no GUI libs
+    python build_exe.py --server-standalone   # onefile console, no GUI libs
+    python build_exe.py --gui                 # onedir windowed desktop
+    python build_exe.py --query-generator     # onefile windowed tool
+    python build_exe.py --all                 # server + gui (+ standalone)
+
+Install the matching requirements first:
+    server: pip install -r requirements-server.txt pyinstaller
+    gui:    pip install -r requirements-gui.txt pyinstaller
+    python -m playwright install chromium   # with PLAYWRIGHT_BROWSERS_PATH=ms-playwright to bundle it
+
+Exit code is non-zero if any build fails (CI depends on this).
+"""
 import argparse
+import os
+import subprocess
+import sys
 
-def build_gui(base_dir):
-    print("\n🚀 Building LeadPulse Enterprise Desktop GUI Executable...")
-    icon_file = "icon.ico" if sys.platform == "win32" else "icon.png"
-    cmd = [
-        sys.executable, "-m", "PyInstaller",
-        "--noconfirm",
-        "--onedir",
-        "--windowed",
-        "--name", "LeadPulse",
-        "--icon", os.path.join(base_dir, icon_file),
-        "--add-data", f"{os.path.join(base_dir, 'assets')}{os.pathsep}assets",
-        "--add-data", f"{os.path.join(base_dir, 'config.env.example')}{os.pathsep}.",
-    ]
+BASE = os.path.dirname(os.path.abspath(__file__))
+SPEC = os.path.join(BASE, "packaging", "leadpulse.spec")
 
-    ms_playwright_dir = os.path.join(base_dir, "ms-playwright")
-    if os.path.exists(ms_playwright_dir):
-        cmd.extend(["--add-data", f"{ms_playwright_dir}{os.pathsep}ms-playwright"])
 
-    cmd.extend([
-        "--hidden-import", "playwright",
-        "--hidden-import", "playwright.async_api",
-        "--hidden-import", "database",
-        "--hidden-import", "scraper",
-        "--hidden-import", "country_data",
-        os.path.join(base_dir, "main.py")
-    ])
-    
-    result = subprocess.run(cmd)
-    return result.returncode == 0
+def build(target):
+    print(f"\n🚀 Building LeadPulse target: {target}")
+    env = dict(os.environ, LEADPULSE_TARGET=target)
+    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", SPEC]
+    result = subprocess.run(cmd, cwd=BASE, env=env)
+    if result.returncode != 0:
+        print(f"❌ Build failed: {target} (exit {result.returncode})")
+        return False
+    print(f"✅ Built: {target} -> dist/")
+    return True
 
-def build_server(base_dir):
-    print("\n🚀 Building LeadPulse Headless Server Binary (for Ubuntu VPS / Linux Servers)...")
-    cmd = [
-        sys.executable, "-m", "PyInstaller",
-        "--noconfirm",
-        "--onedir",
-        "--console",
-        "--name", "LeadPulse-Server",
-        "--add-data", f"{os.path.join(base_dir, 'assets')}{os.pathsep}assets",
-        "--add-data", f"{os.path.join(base_dir, 'config.env.example')}{os.pathsep}.",
-        "--exclude-module", "PySide6",
-        "--exclude-module", "shiboken6",
-    ]
 
-    ms_playwright_dir = os.path.join(base_dir, "ms-playwright")
-    if os.path.exists(ms_playwright_dir):
-        cmd.extend(["--add-data", f"{ms_playwright_dir}{os.pathsep}ms-playwright"])
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="LeadPulse binary builder")
+    parser.add_argument("--server", action="store_true", help="Headless server (onedir, console, no GUI)")
+    parser.add_argument("--server-standalone", action="store_true", help="Headless server single file (onefile)")
+    parser.add_argument("--gui", action="store_true", help="Desktop GUI (onedir, windowed)")
+    parser.add_argument("--query-generator", action="store_true", help="Maps query generator GUI (onefile)")
+    parser.add_argument("--all", action="store_true", help="Server + standalone + GUI")
+    args = parser.parse_args(argv)
 
-    cmd.extend([
-        "--hidden-import", "playwright",
-        "--hidden-import", "playwright.async_api",
-        "--hidden-import", "database",
-        "--hidden-import", "scraper",
-        "--hidden-import", "country_data",
-        os.path.join(base_dir, "main.py")
-    ])
-    
-    result = subprocess.run(cmd)
-    return result.returncode == 0
-
-def main():
-    parser = argparse.ArgumentParser(description="LeadPulse Enterprise Executable Builder")
-    parser.add_argument("--server", action="store_true", help="Build Headless Server Binary (No GUI)")
-    parser.add_argument("--gui", action="store_true", help="Build Graphical Desktop Executable")
-    parser.add_argument("--all", action="store_true", help="Build both GUI and Headless Server binaries")
-    args = parser.parse_args()
-
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    
-    if args.server:
-        build_server(base_dir)
-    elif args.gui:
-        build_gui(base_dir)
+    targets = []
+    if args.all:
+        targets = ["server", "server-standalone", "gui"]
     else:
-        build_server(base_dir)
+        if args.server:
+            targets.append("server")
+        if args.server_standalone:
+            targets.append("server-standalone")
+        if args.gui:
+            targets.append("gui")
+        if args.query_generator:
+            targets.append("query-generator")
+    if not targets:
+        # Default: server always; GUI only if PySide6 is available.
+        targets = ["server"]
         try:
-            import PySide6
-            build_gui(base_dir)
+            import PySide6  # noqa: F401
+            targets.append("gui")
         except ImportError:
-            print("PySide6 not installed, skipping GUI desktop build.")
+            print("PySide6 not installed, skipping GUI build "
+                  "(pip install -r requirements-gui.txt).")
+
+    ok = all([build(t) for t in targets])
+    return 0 if ok else 1
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

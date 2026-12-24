@@ -96,7 +96,13 @@ def test_multi_person_extraction():
 
 def test_database():
     print("\nTesting database integration...")
-    db = DatabaseManager("test_leads.db")
+    # Isolate: never touch production Supabase or a real leads.db.
+    import tempfile
+    os.environ["SUPABASE_URL"] = ""
+    os.environ["SUPABASE_KEY"] = ""
+    os.environ.pop("SUPABASE_SERVICE_KEY", None)
+    _tmp = tempfile.mkdtemp(prefix="leadpulse-test-")
+    db = DatabaseManager(os.path.join(_tmp, "test_leads.db"))
     
     test_lead = {
         "place_id": "test_id_123",
@@ -145,9 +151,9 @@ def test_database():
         assert row[2] == "https://new-website.com", f"Merge failed: website not updated to {row[2]}"
     print("  [PASS] Smart Merge logic working")
 
-    # Cleanup
-    if os.path.exists("test_leads.db"):
-        os.remove("test_leads.db")
+    # Cleanup (temp dir only)
+    import shutil
+    shutil.rmtree(_tmp, ignore_errors=True)
     print("  [PASS] Database cleanup done")
 
 if __name__ == "__main__":

@@ -348,6 +348,7 @@ HTML_TEMPLATE = """
 
         // Workers Grid
         const grid = document.getElementById('worker-grid');
+        const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
         grid.innerHTML = '';
         
         for (const [name, w] of Object.entries(data.workers)) {
@@ -365,7 +366,7 @@ HTML_TEMPLATE = """
                     if (line.includes('Deep crawling')) cls = 'highlight-crawl';
                     else if (line.includes('Stored lead') || line.includes('Extracted')) cls = 'highlight-store';
                     else if (line.includes('ERROR') || line.includes('error')) cls = 'highlight-error';
-                    return `<div class="log-line ${cls}">${line}</div>`;
+                    return `<div class="log-line ${cls}">${esc(line)}</div>`;
                 }).join('');
             } else {
                 logsHtml = '<div class="log-line" style="color:#64748b;">No logs captured.</div>';
@@ -379,8 +380,8 @@ HTML_TEMPLATE = """
             card.innerHTML = `
                 <div>
                     <div class="worker-top">
-                        <span class="worker-name">⚙️ ${name}</span>
-                        <span class="status-pill ${statusClass}">${statusText}</span>
+                        <span class="worker-name">⚙️ ${esc(name)}</span>
+                        <span class="status-pill ${esc(statusClass)}">${esc(statusText)}</span>
                     </div>
 
                     <div class="worker-progress-box">
@@ -408,16 +409,16 @@ HTML_TEMPLATE = """
                         </div>
                         <div class="stat-item">
                             <div class="lbl">📅 Timestamp</div>
-                            <div class="val" style="font-size:11px;">${w.last_activity ? w.last_activity.split(' ')[1] : 'N/A'}</div>
+                            <div class="val" style="font-size:11px;">${esc(w.last_activity ? w.last_activity.split(' ')[1] : 'N/A')}</div>
                         </div>
                     </div>
 
-                    <div class="query-box" title="${w.current_query_name || 'Idle'}">
-                        🎯 <strong>Query:</strong> ${w.current_query_name || 'Preparing query task...'}
+                    <div class="query-box" title="${esc(w.current_query_name || 'Idle')}">
+                        🎯 <strong>Query:</strong> ${esc(w.current_query_name || 'Preparing query task...')}
                     </div>
 
-                    <div class="url-box" title="${w.current_url || 'Idle'}">
-                        ${w.current_url ? '🔗 Crawling: ' + w.current_url : '💤 Waiting for next lead URL...'}
+                    <div class="url-box" title="${esc(w.current_url || 'Idle')}">
+                        ${w.current_url ? '🔗 Crawling: ' + esc(w.current_url) : '💤 Waiting for next lead URL...'}
                     </div>
                 </div>
 
@@ -620,4 +621,8 @@ def api_status():
     })
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=False)
+    # Localhost by default: no auth, and it exposes queries/logs.
+    # Set DASHBOARD_HOST=0.0.0.0 only on a trusted network.
+    import os
+    app.run(host=os.getenv('DASHBOARD_HOST', '127.0.0.1'),
+            port=int(os.getenv('DASHBOARD_PORT', '5000')), debug=False)

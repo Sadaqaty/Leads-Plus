@@ -10,15 +10,20 @@ from PySide6.QtCore import Qt, QThread, Signal, Slot, QSize
 from PySide6.QtGui import QFont, QColor, QIcon, QPixmap
 from scraper import MapsScraper
 from database import DatabaseManager
-from wakepy import keep
+try:
+    from wakepy import keep
+except Exception:  # optional: GUI must start without wakepy
+    import contextlib
+    class _Keep:
+        @staticmethod
+        def running():
+            return contextlib.nullcontext()
+    keep = _Keep()
+import app_paths
 
 def get_resource_path(relative_path):
-    """Get absolute path to resource, works for dev and for PyInstaller bundle."""
-    if hasattr(sys, '_MEIPASS'):
-        base_path = sys._MEIPASS
-    else:
-        base_path = os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(base_path, relative_path)
+    """Bundled read-only resource path (dev + PyInstaller)."""
+    return app_paths.resource_path(relative_path)
 
 def load_svg_pixmap(svg_filename, width=38, height=38):
     """Load vector SVG icon cleanly into a QPixmap."""
@@ -93,25 +98,34 @@ class StatCard(QFrame):
 
 class ScraperThread(QThread):
     result_ready = Signal(dict, dict) # item, meta
-    finished = Signal()
+    # NOT named 'finished': that shadows QThread.finished and let the UI
+    # restart while the thread was still cleaning up (crash).
+    scrape_done = Signal()
     error = Signal(str)
 
-    def __init__(self, queries, limit, headless=True):
+    def __init__(self, queries, limit, headless=True, db=None):
         super().__init__()
         self.queries = queries
         self.limit = limit
         self.headless = headless
-        self.scraper = MapsScraper()
+        self.scraper = MapsScraper(db=db)
         self.stop_event = None
+        self._loop = None
+        self._stop_requested = False
 
     def stop(self):
-        if self.stop_event:
-            self.stop_event.set()
+        # asyncio.Event is not thread-safe: set it on the worker loop.
+        self._stop_requested = True
+        if self._loop is not None and self.stop_event is not None:
+            self._loop.call_soon_threadsafe(self.stop_event.set)
 
     def run(self):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
+        self._loop = loop
         self.stop_event = asyncio.Event()
+        if self._stop_requested:
+            self.stop_event.set()
         
         async def callback(data, meta):
             if self.stop_event.is_set():
@@ -127,7 +141,7 @@ class ScraperThread(QThread):
                     stop_event=self.stop_event,
                     headless=self.headless
                 ))
-            self.finished.emit()
+            self.scrape_done.emit()
         except Exception as e:
             self.error.emit(str(e))
         finally:
@@ -264,8 +278,9 @@ class ModernMapsExtractor(QMainWindow):
         settings_layout.addWidget(limit_label)
         
         self.limit_spin = QSpinBox()
-        self.limit_spin.setRange(1, 10000)
+        self.limit_spin.setRange(0, 10000)  # 0 = unlimited, like CLI
         self.limit_spin.setValue(100)
+        self.limit_spin.setSpecialValueText('Unlimited')
         self.limit_spin.setSuffix(" items")
         self.limit_spin.setStyleSheet("""
             QSpinBox {
@@ -280,6 +295,7 @@ class ModernMapsExtractor(QMainWindow):
                 border: none;
             }
         """)
+        settings_layout.addWidget(self.limit_spin)
         settings_layout.addStretch()
         
         # Stop Session Button
@@ -514,9 +530,9 @@ class ModernMapsExtractor(QMainWindow):
         is_headless = True
         self.progress_detail.setText("Playwright engine starting up (high-speed background mode)...")
         
-        self.thread = ScraperThread(queries, self.limit_spin.value(), headless=is_headless)
+        self.thread = ScraperThread(queries, self.limit_spin.value(), headless=is_headless, db=self.db)
         self.thread.result_ready.connect(self.on_item_extracted)
-        self.thread.finished.connect(self.on_finished)
+        self.thread.scrape_done.connect(self.on_finished)
         self.thread.error.connect(self.on_error)
         self.thread.start()
 

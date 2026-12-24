@@ -1,0 +1,5 @@
+# Optional standalone tools, not shipped in any binary:
+# dashboard.py (Flask), geo-coding.py (geopy), city_area_query_builder.py
+flask
+geopy
+requests==2.32.5
