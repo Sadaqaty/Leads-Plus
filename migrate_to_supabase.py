@@ -11,12 +11,17 @@ logger = logging.getLogger("MigrateToSupabase")
 def migrate_to_supabase(csv_file=None, db_file=None, batch_size=25):
     """
     Import leads and contacts into Supabase Cloud Database.
-    Prevents duplicates using UNIQUE constraints and Smart Merging:
-    - If entry exists: Retains old data and enriches missing fields (e.g. emails, phones, socials).
-    - If entry is new: Inserts clean record.
+
+    Works with the default anon insert-only key (no service key needed):
+    leads/contacts go through DatabaseManager, so anon mode inserts
+    missing rows with ON CONFLICT DO NOTHING (existing rows are left
+    untouched — anon cannot UPDATE), while an optional owner
+    service_role key additionally fill-merges existing rows. Contacts
+    are cleaned/deduped the same way as live extraction. Nothing is
+    ever deleted or overwritten with worse data.
     """
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    db_manager = DatabaseManager()
+    db_manager = DatabaseManager(db_path=db_file) if db_file else DatabaseManager()
     
     if not db_manager.is_supabase_connected:
         logger.error("Supabase connection is NOT active. Please configure SUPABASE_URL and SUPABASE_KEY in config.env first!")
@@ -32,7 +37,6 @@ def migrate_to_supabase(csv_file=None, db_file=None, batch_size=25):
     ]
 
     total_inserted = 0
-    total_updated = 0
     total_skipped = 0
 
     # 1. Import from Mega CSV if provided
@@ -49,64 +53,21 @@ def migrate_to_supabase(csv_file=None, db_file=None, batch_size=25):
                 if not place_id or place_id == "N/A":
                     total_skipped += 1
                     continue
-
-                try:
-                    # Query existing entry in Supabase
-                    res = db_manager.supabase.table("leads").select("*").eq("place_id", place_id).execute()
-                    existing = res.data[0] if res.data else None
-
-                    if existing:
-                        # Smart Merge: Keep existing valid info and append new info where missing
-                        merged = {}
-                        has_changes = False
-                        for field in lead_fields:
-                            new_val = str(row.get(field, "N/A")).strip()
-                            old_val = str(existing.get(field, "N/A")).strip()
-
-                            if field == "email":
-                                new_emails = [e.strip() for e in new_val.split(',') if e.strip() and e.strip() != "N/A"]
-                                old_emails = [e.strip() for e in old_val.split(',') if e.strip() and e.strip() != "N/A"]
-                                combined = list(dict.fromkeys(old_emails + new_emails))
-                                merged["email"] = ", ".join(combined) if combined else "N/A"
-                                if merged["email"] != old_val:
-                                    has_changes = True
-                            elif new_val not in ["N/A", "", "None", "0"] and old_val in ["N/A", "", "None", "0"]:
-                                merged[field] = new_val
-                                has_changes = True
-                            else:
-                                merged[field] = old_val
-
-                        if has_changes:
-                            if "contacts_count" in merged:
-                                try:
-                                    merged["contacts_count"] = int(merged["contacts_count"]) if str(merged["contacts_count"]).strip() not in ["N/A", "", "None"] else 0
-                                except ValueError:
-                                    merged["contacts_count"] = 0
-                            db_manager.supabase.table("leads").update(merged).eq("place_id", place_id).execute()
-                            total_updated += 1
-                        else:
-                            total_skipped += 1
-                    else:
-                        # Clean new entry insert
-                        clean_row = {}
-                        for f in lead_fields:
-                            val = str(row.get(f, "N/A")).strip()
-                            if f == "contacts_count":
-                                try:
-                                    clean_row[f] = int(val) if val not in ["N/A", "", "None"] else 0
-                                except ValueError:
-                                    clean_row[f] = 0
-                            else:
-                                clean_row[f] = val
-
-                        db_manager.supabase.table("leads").insert(clean_row).execute()
-                        total_inserted += 1
-
-                    if i % batch_size == 0 or i == len(rows):
-                        logger.info(f"Processed [{i}/{len(rows)}] CSV records (Inserted: {total_inserted}, Merged: {total_updated}, Skipped: {total_skipped})...")
-
-                except Exception as e:
-                    logger.warning(f"Error processing place_id '{place_id}': {e}")
+                # DatabaseManager handles anon insert-only upsert and
+                # optional service-key fill-merge; placeholder names
+                # are recovered/flagged and never uploaded as-is.
+                lead = {f: str(row.get(f, "N/A")).strip() for f in lead_fields}
+                lead["place_id"] = place_id
+                if db_manager.insert_lead(lead):
+                    total_inserted += 1
+                    # Contacts derived from the lead's own fields.
+                    contacts = db_manager.build_contacts_for_lead(lead)
+                    if contacts:
+                        db_manager.insert_contacts(contacts)
+                else:
+                    total_skipped += 1
+                if i % batch_size == 0 or i == len(rows):
+                    logger.info(f"Processed [{i}/{len(rows)}] CSV records (Stored: {total_inserted}, Skipped: {total_skipped})...")
 
     # 2. Also sync local SQLite contacts table if available
     sqlite_file = os.path.abspath(db_file) if db_file else os.path.join(base_dir, "leads.db")
@@ -121,26 +82,23 @@ def migrate_to_supabase(csv_file=None, db_file=None, batch_size=25):
 
             logger.info(f"Syncing {len(contacts_rows)} contacts from local DB to Supabase...")
             contact_fields = ["lead_place_id", "name", "role", "email", "phone", "linkedin"]
-
+            batch = []
             for row in contacts_rows:
                 row_dict = dict(zip(contact_cols, row))
-                clean_contact = {f: str(row_dict.get(f, "N/A")).strip() for f in contact_fields}
-                lead_place_id = clean_contact.get("lead_place_id", "N/A")
-                if not lead_place_id or lead_place_id in ["N/A", "", "None"]:
-                    continue
-                try:
-                    db_manager.supabase.table("contacts").insert(clean_contact).execute()
-                except Exception as e:
-                    logger.warning(f"Contact migration skipped for place_id '{lead_place_id}': {e}")
+                batch.append({f: row_dict.get(f, "N/A") for f in contact_fields})
+                if len(batch) >= 200:
+                    db_manager.insert_contacts(batch)
+                    batch = []
+            if batch:
+                db_manager.insert_contacts(batch)
             conn.close()
         except Exception as e:
             logger.warning(f"Contacts sync warning: {e}")
 
     logger.info("\n" + "="*50)
-    logger.info("🎉 SUPABASE SMART IMPORT & ENRICHMENT COMPLETE!")
-    logger.info(f"New Leads Inserted : {total_inserted}")
-    logger.info(f"Existing Leads Enriched: {total_updated}")
-    logger.info(f"Duplicates Skipped  : {total_skipped}")
+    logger.info("🎉 SUPABASE IMPORT COMPLETE!")
+    logger.info(f"Leads Stored (insert-only: duplicates ignored server-side): {total_inserted}")
+    logger.info(f"Skipped (no place_id / local failure): {total_skipped}")
     logger.info("="*50)
     return True
 

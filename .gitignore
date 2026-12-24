@@ -5,3 +5,4 @@ output/
 venv/
 __pycache__/
 cache/
+config.env

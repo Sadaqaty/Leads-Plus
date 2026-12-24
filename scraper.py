@@ -1,5 +1,6 @@
 import os
 import asyncio
+import time
 from playwright.async_api import async_playwright
 import json
 import logging
@@ -7,6 +8,11 @@ import re
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse, unquote, quote
 from database import DatabaseManager
+from reliability import (
+    CheckpointStore, PlaceTimer, QueryRetryStore,
+    atomic_write_text, classify_query_outcome, derive_contacts,
+    resolve_place_name,
+)
 from email_validator import validate_email, EmailNotValidError
 import phonenumbers
 from country_data import ALL_CCTLD_MAP, COUNTRY_NAME_MAP, infer_country_code, format_and_validate_phone
@@ -1032,6 +1038,8 @@ class ProxyManager:
 class MapsScraper:
     def __init__(self, proxy_list=None, proxy_file=None, no_proxy=False):
         self.results = []
+        self.dropped_places = 0
+        self.dedup_degraded = False
         self.db = DatabaseManager()
         self.proxy_manager = ProxyManager(proxy_list=proxy_list, proxy_file=proxy_file, no_proxy=no_proxy)
 
@@ -1084,8 +1092,8 @@ class MapsScraper:
                 new_lines.append(line)
 
             if removed:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.writelines(new_lines)
+                # Atomic rewrite: a kill mid-write must not truncate the queue.
+                atomic_write_text(file_path, "".join(new_lines))
                 logger.info(f"🗑️ Completed & auto-removed query '{completed_query}' from {os.path.basename(file_path)}")
         except Exception as e:
             logger.warning(f"Could not auto-remove query '{completed_query}' from file {file_path}: {e}")
@@ -1111,10 +1119,20 @@ class MapsScraper:
         # Pre-fetch existing place_ids from Supabase & SQLite to skip already extracted leads instantly
         try:
             self.existing_place_ids = self.db.get_existing_place_ids()
-            logger.info(f"Loaded {len(self.existing_place_ids)} existing place IDs from database to skip already extracted leads.")
+            self.dedup_degraded = bool(getattr(self.db, "dedup_degraded", False))
+            logger.info(f"Loaded {len(self.existing_place_ids)} existing place IDs from database to skip already extracted leads. dedup_degraded={self.dedup_degraded}")
+            if self.dedup_degraded:
+                logger.error("DEDUP DEGRADED: Supabase place-ID load failed; using local ID set only. See database log for grant/RLS hint.")
         except Exception as pid_err:
-            logger.warning(f"Could not load existing place_ids: {pid_err}")
+            self.dedup_degraded = True
+            logger.error(f"DEDUP DEGRADED: could not load existing place_ids: {pid_err}. Continuing with empty/local dedup set.")
             self.existing_place_ids = set()
+
+        # Restart resume + failed-query retry state (sidecars of query file)
+        checkpoint = CheckpointStore(query_file) if query_file else None
+        retry_store = QueryRetryStore(query_file) if query_file else None
+        if checkpoint and checkpoint.completed_count:
+            logger.info(f"Resuming: {checkpoint.completed_count} queries already completed in checkpoint; they will be skipped.")
 
         async with async_playwright() as p:
             try:
@@ -1133,6 +1151,15 @@ class MapsScraper:
             for q_idx, query in enumerate(queries, 1):
                 if stop_event and stop_event.is_set():
                     break
+                if checkpoint and checkpoint.is_completed(query):
+                    logger.info(f"⏩ Skipping checkpoint-completed query [{q_idx}/{len(queries)}]: {query}")
+                    continue
+                if retry_store and not retry_store.is_due(query):
+                    logger.info(f"⏳ Skipping query in retry backoff [{q_idx}/{len(queries)}]: {query}")
+                    continue
+                query_dropped_start = self.dropped_places
+                feed_seen = False
+                technical_error = None
                     
                 # Re-launch browser if it died or disconnected unexpectedly during previous queries
                 if not browser or not browser.is_connected():
@@ -1207,6 +1234,11 @@ class MapsScraper:
 
                 if not nav_success or not page:
                     logger.error(f"Error executing query '{query}': All navigation attempts failed.")
+                    if retry_store:
+                        outcome = retry_store.record_failure(query, "All navigation attempts failed")
+                        logger.warning(f"Query kept in queue ({outcome}, attempt {retry_store.attempts(query)}): {query}")
+                        if outcome == "dead_letter" and query_file:
+                            self._remove_completed_query_from_file(query_file, query)
                     continue
 
                 await self._stealth_delay(1.5, 3.0)
@@ -1260,6 +1292,8 @@ class MapsScraper:
 
                     # Find place links in results list
                     elements = await page.query_selector_all('a[href*="/maps/place/"]')
+                    if elements:
+                        feed_seen = True
                     new_items_found = False
 
                     for elem in elements:
@@ -1295,12 +1329,22 @@ class MapsScraper:
                             else:
                                 place_url += "&hl=en" if "?" in place_url else "?hl=en"
 
+                            place_timer = PlaceTimer()
                             # Open place detail view inside stealth context safely
                             detail_page = await context.new_page()
                             await self._navigate_with_retry(detail_page, place_url, max_retries=2, timeout=15000, current_proxy=current_proxy)
                             await self._stealth_delay(0.8, 1.8)
 
+                            place_timer.mark("open")
                             item = await self._parse_place_details(detail_page, query)
+                            place_timer.mark("parse")
+                            if item:
+                                resolved_name, name_status = resolve_place_name(
+                                    item.get("name"), item.get("link") or place_url)
+                                if name_status != "ok":
+                                    logger.warning(f"Placeholder name ({name_status}) for {place_url}: {resolved_name}")
+                                    item["name"] = resolved_name
+                                item["name_status"] = name_status
 
                             if item and item.get("place_id") != "N/A" and item.get("name") != "N/A":
                                 # Deep web crawl if website is present
@@ -1314,9 +1358,10 @@ class MapsScraper:
                                     logger.info(f"Deep crawling website: {website}")
                                     crawler = DeepCrawler(browser)
                                     try:
+                                        crawl_budget = max(1.0, min(12.0, place_timer.remaining_s()))
                                         contacts, emails, phones, socials = await asyncio.wait_for(
                                             crawler.crawl_site(website, stop_event=stop_event, address=item.get("address"), query=query),
-                                            timeout=12.0
+                                            timeout=crawl_budget
                                         )
                                     except asyncio.TimeoutError:
                                         logger.warning(f"⏰ Deep crawl hard deadline reached (12s limit) for website: {website}. Skipping to save time.")
@@ -1325,11 +1370,13 @@ class MapsScraper:
                                         logger.warning(f"Deep crawl exception for {website}: {crawl_err}")
                                         contacts, emails, phones, socials = [], set(), set(), {}
 
-                                # Enrich item with deep crawl results
+                                # Enrich item with deep crawl results.
+                                # Keep every valid email (comma-joined, as
+                                # the DB merge expects) instead of only
+                                # the first; contacts_count is set below
+                                # from real contacts, not the email count.
                                 if emails:
-                                    valid_email_list = list(emails)
-                                    item["email"] = valid_email_list[0]
-                                    item["contacts_count"] = len(valid_email_list)
+                                    item["email"] = ", ".join(sorted(emails))
                                 if phones and item.get("phone") == "N/A":
                                     item["phone"] = list(phones)[0]
                                     
@@ -1337,15 +1384,22 @@ class MapsScraper:
                                     if item.get(s_name) == "N/A":
                                         item[s_name] = s_url
 
+                                place_timer.mark("deep_crawl")
+                                # Contacts: team members + business/owner
+                                # contact derived from collected fields.
+                                contacts = derive_contacts(item, contacts)
+                                item["contacts_count"] = len(contacts)
                                 # Save Lead directly to Supabase & local SQLite
                                 self.db.insert_lead(item)
+                                place_timer.mark("save")
+                                logger.info(f"⏱️ Place timing {item.get('name')}: {place_timer.summary()}")
                                 if item.get("place_id") and item["place_id"] != "N/A":
                                     self.existing_place_ids.add(item["place_id"])
 
-                                # Save discovered Contacts in a single bulk operation
+                                # Save contacts in a single bulk operation
+                                # (local always; anon insert-only sync;
+                                # placeholder-lead contacts stay local).
                                 if contacts:
-                                    for c in contacts:
-                                        c["lead_place_id"] = item["place_id"]
                                     self.db.insert_contacts(contacts)
 
                                 scraped_count += 1
@@ -1368,7 +1422,11 @@ class MapsScraper:
                                 await self._stealth_delay(0.6, 1.4)
 
                         except Exception as elem_err:
-                            logger.warning(f"Error parsing place item: {elem_err}")
+                            self.dropped_places += 1
+                            logger.warning(
+                                f"Error parsing place item (dropped #{self.dropped_places}): {elem_err}",
+                                exc_info=True,
+                            )
                         finally:
                             if detail_page:
                                 try:
@@ -1403,6 +1461,7 @@ class MapsScraper:
                     else:
                         stuck_counter += 1
                         if stuck_counter >= 3:
+                            technical_error = "No search feed found"
                             logger.warning(f"No search feed found on page for query '{query}'. Moving to next query.")
                             break
                         await self._stealth_delay(1.5, 2.5)
@@ -1419,8 +1478,26 @@ class MapsScraper:
                         pass
                 gc.collect()
 
-                if query_file:
-                    self._remove_completed_query_from_file(query_file, query)
+                dropped_this_query = self.dropped_places - query_dropped_start
+                outcome = classify_query_outcome(scraped_count, feed_seen, technical_error)
+                logger.info(
+                    f"Query summary '{query}': outcome={outcome} stored={scraped_count} "
+                    f"dropped={dropped_this_query} dedup_degraded={self.dedup_degraded}"
+                )
+                if outcome == "technical_failure":
+                    # Never auto-remove a technically-failed query.
+                    if retry_store:
+                        state = retry_store.record_failure(query, technical_error or "technical failure")
+                        logger.warning(f"Query kept in queue ({state}, attempt {retry_store.attempts(query)}): {query}")
+                        if state == "dead_letter" and query_file:
+                            self._remove_completed_query_from_file(query_file, query)
+                else:
+                    if retry_store:
+                        retry_store.record_success(query)
+                    if checkpoint:
+                        checkpoint.mark_completed(query, index=q_idx)
+                    if query_file:
+                        self._remove_completed_query_from_file(query_file, query)
 
             try:
                 await browser.close()

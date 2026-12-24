@@ -1,15 +1,110 @@
 import os
 import sys
+import time
 import sqlite3
 import logging
 import traceback
 from supabase import create_client, Client
+from reliability import CONTACT_FIELDS, dedupe_contacts, derive_contacts, resolve_place_name
 
 logger = logging.getLogger(__name__)
 
 # Suppress verbose HTTP request logs from httpx and httpcore
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+def supabase_key_kind(key):
+    """Classify a Supabase key without ever logging its value.
+
+    Returns 'service_role', 'anon', 'unknown', or 'none'. Legacy keys are
+    JWTs whose payload carries a `role` claim; newer keys use sb_secret_ /
+    sb_publishable_ prefixes.
+    """
+    if not key:
+        return "none"
+    key = key.strip()
+    if key.startswith("sb_secret_"):
+        return "service_role"
+    if key.startswith("sb_publishable_"):
+        return "anon"
+    parts = key.split(".")
+    if len(parts) == 3:
+        try:
+            import base64
+            import json as _json
+            payload = parts[1] + "=" * (-len(parts[1]) % 4)
+            claims = _json.loads(base64.urlsafe_b64decode(payload))
+            role = claims.get("role")
+            if role in ("service_role", "anon"):
+                return role
+        except Exception:
+            pass
+    return "unknown"
+
+
+def is_duplicate_insert_error(exc):
+    """True for a unique-violation on insert (Postgres 23505 / HTTP 409).
+
+    In anon insert-only mode a duplicate place_id means the lead is
+    already in Supabase: that is success, not an error.
+    """
+    text = str(exc).lower()
+    code = str(getattr(exc, "code", "") or "")
+    status = str(getattr(exc, "status", "") or getattr(exc, "status_code", "") or "")
+    return (
+        code == "23505"
+        or status == "409"
+        or "23505" in text
+        or "duplicate key" in text
+        or "already exists" in text
+    )
+
+
+def load_supabase_config(base_dir, config_paths=None):
+    """Load (url, key, kind). Anon insert-only is the default mode.
+
+    Anon (RLS: INSERT policy, no SELECT/UPDATE/DELETE) is all the
+    shipped GUI binary and workers need: dedup is local IDs plus
+    ON CONFLICT DO NOTHING. A service_role key is OPTIONAL, owner-only
+    (full SELECT dedup / fill-only merge), and must only come from
+    environment or a local config.env — never commit it, never log it,
+    never embed it in a distributed binary. Nothing requires it.
+    """
+    url = os.getenv("SUPABASE_URL", "")
+    service_key = os.getenv("SUPABASE_SERVICE_KEY", "") or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    anon_key = os.getenv("SUPABASE_KEY", "")
+
+    if config_paths is None:
+        config_paths = [
+            os.path.join(base_dir, "config.env"),
+            os.path.join(os.getcwd(), "config.env"),
+            os.path.expanduser("~/config.env"),
+        ]
+        if hasattr(sys, "_MEIPASS"):
+            config_paths.append(os.path.join(sys._MEIPASS, "config.env"))
+
+    for config_path in config_paths:
+        if not os.path.exists(config_path):
+            continue
+        with open(config_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if k == "SUPABASE_URL" and not url:
+                    url = v
+                elif k in ("SUPABASE_SERVICE_KEY", "SUPABASE_SERVICE_ROLE_KEY") and not service_key:
+                    service_key = v
+                elif k == "SUPABASE_KEY" and not anon_key:
+                    anon_key = v
+        if url and service_key:
+            break
+
+    key = service_key or anon_key
+    return url, key, supabase_key_kind(key)
+
 
 class DatabaseManager:
     """
@@ -20,47 +115,50 @@ class DatabaseManager:
         base_dir = os.path.dirname(os.path.abspath(__file__))
         self.db_path = os.path.abspath(db_path) if db_path else os.path.join(base_dir, "leads.db")
         
-        # Load Supabase credentials from env or config file
-        self.supabase_url = os.getenv("SUPABASE_URL", "")
-        self.supabase_key = os.getenv("SUPABASE_KEY", "")
-        
-        possible_config_paths = [
-            os.path.join(base_dir, "config.env"),
-            os.path.join(os.getcwd(), "config.env"),
-            os.path.expanduser("~/config.env")
-        ]
-        if hasattr(sys, '_MEIPASS'):
-            possible_config_paths.append(os.path.join(sys._MEIPASS, "config.env"))
-
-        for config_path in possible_config_paths:
-            if os.path.exists(config_path):
-                with open(config_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line and not line.startswith("#") and "=" in line:
-                            k, v = line.split("=", 1)
-                            if k.strip() == "SUPABASE_URL" and not self.supabase_url:
-                                self.supabase_url = v.strip()
-                            elif k.strip() == "SUPABASE_KEY" and not self.supabase_key:
-                                self.supabase_key = v.strip()
-                if self.supabase_url and self.supabase_key:
-                    break
+        # Load Supabase credentials from env or local config.env.
+        # Default: anon insert-only. Service key optional, owner-only.
+        self.supabase_url, self.supabase_key, self.supabase_key_kind = \
+            load_supabase_config(base_dir)
 
         self.supabase: Client = None
         self.is_supabase_connected = False
+        # True when existing place-ID load failed: dedup is degraded and
+        # must be reported loudly instead of silently treating DB as empty.
+        self.dedup_degraded = False
+        self._anon_mode_logged = False
         
         # Try initializing Supabase client
         if self.supabase_url and self.supabase_key and "your-project-id" not in self.supabase_url:
             try:
                 self.supabase = create_client(self.supabase_url, self.supabase_key)
                 self.is_supabase_connected = True
-                logger.info("Connected to Supabase Cloud Database.")
+                logger.info(f"Connected to Supabase Cloud Database. (key kind: {self.supabase_key_kind})")
+                if self.insert_only_mode:
+                    self._log_anon_insert_only_mode()
             except Exception as e:
                 logger.warning(f"Supabase connection failed: {e}. Falling back to SQLite.")
                 self.is_supabase_connected = False
 
         # Always initialize local SQLite database as fallback/cache
         self._init_local_db()
+
+    @property
+    def insert_only_mode(self):
+        """Anon key: RLS allows INSERT only (no SELECT/UPDATE/DELETE).
+
+        This is the shipped-GUI mode. Dedup happens server-side via
+        ON CONFLICT (place_id) DO NOTHING plus the local ID set; the
+        existing-place-IDs SELECT is skipped instead of failing.
+        """
+        return self.is_supabase_connected and self.supabase_key_kind == "anon"
+
+    def _log_anon_insert_only_mode(self):
+        if not self._anon_mode_logged:
+            self._anon_mode_logged = True
+            logger.info(
+                "anon insert-only mode: dedup via ON CONFLICT, "
+                "local ID fallback active"
+            )
 
     def _init_local_db(self):
         try:
@@ -124,12 +222,36 @@ class DatabaseManager:
                     "workday_timing": "TEXT", "is_temporarily_closed": "TEXT",
                     "address": "TEXT", "latitude": "TEXT", "longitude": "TEXT",
                     "review_keywords": "TEXT", "link": "TEXT", "contacts_count": "INTEGER DEFAULT 0",
-                    "created_at": "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+                    "created_at": "TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                    "name_status": "TEXT DEFAULT 'ok'"
                 }
                 for col, col_type in expected_cols.items():
                     if col not in existing_cols:
                         logger.info(f"Auto-migrating SQLite leads table: adding missing column '{col}'")
                         cursor.execute(f"ALTER TABLE leads ADD COLUMN {col} {col_type}")
+
+                # Contacts auto-migrate + dedup unique index. Legacy DBs
+                # may hold duplicate contacts; index creation then fails
+                # and code-level dedup still applies (never delete rows
+                # silently to force the index).
+                cursor.execute("PRAGMA table_info(contacts)")
+                contact_cols = {c[1] for c in cursor.fetchall()}
+                for col, col_type in {
+                    "lead_place_id": "TEXT", "name": "TEXT", "role": "TEXT",
+                    "email": "TEXT", "phone": "TEXT", "linkedin": "TEXT",
+                    "created_at": "TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+                }.items():
+                    if col not in contact_cols:
+                        logger.info(f"Auto-migrating SQLite contacts table: adding '{col}'")
+                        cursor.execute(f"ALTER TABLE contacts ADD COLUMN {col} {col_type}")
+                try:
+                    cursor.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_unique "
+                        "ON contacts (lead_place_id, name, email)")
+                except sqlite3.IntegrityError:
+                    logger.warning(
+                        "Contacts unique index not created: legacy duplicate "
+                        "contacts exist; code-level dedup remains active.")
 
                 conn.commit()
         except Exception as e:
@@ -141,6 +263,22 @@ class DatabaseManager:
             logger.warning(f"Skipping lead with no place_id: {lead_data.get('name')}")
             return False
 
+        # Placeholder-name guard: recover from the Maps slug when possible;
+        # unresolved placeholders are stored locally flagged and never
+        # uploaded to Supabase as-is.
+        resolved_name, name_status = resolve_place_name(
+            lead_data.get("name"), lead_data.get("link")
+        )
+        if name_status == "recovered":
+            logger.info(f"Recovered placeholder name from Maps slug: {resolved_name}")
+            lead_data = {**lead_data, "name": resolved_name}
+        lead_data = {**lead_data, "name_status": name_status}
+        if name_status == "placeholder":
+            logger.warning(
+                f"Placeholder name unresolved for place_id={place_id}; "
+                "storing locally flagged, excluding from Supabase upload."
+            )
+
         fields = [
             "place_id", "name", "query", "is_spending_on_ads", "reviews", 
             "rating", "first_review", "website", "phone", "can_claim", 
@@ -150,10 +288,36 @@ class DatabaseManager:
             "contacts_count"
         ]
 
-        # 1. Push to Supabase if connected (with 3-attempt network retry)
-        if self.is_supabase_connected:
+        # 1. Push to Supabase if connected (with 3-attempt network retry).
+        # Any failure here must never drop the lead: local persist below
+        # always runs (the missing `import time` in this retry path used
+        # to raise NameError and silently drop 1,895 extracted places).
+        if self.is_supabase_connected and name_status != "placeholder":
             for attempt in range(1, 4):
                 try:
+                    if self.insert_only_mode:
+                        # Anon cannot SELECT/UPDATE (RLS insert-only):
+                        # upsert with ignore-duplicates = ON CONFLICT
+                        # (place_id) DO NOTHING. Already-known leads are
+                        # skipped server-side, never overwritten.
+                        clean_lead = {}
+                        for f in fields:
+                            val = lead_data.get(f, "N/A")
+                            if f == "contacts_count":
+                                try:
+                                    clean_lead[f] = int(val) if str(val).strip() not in ["N/A", "", "None"] else 0
+                                except (ValueError, TypeError):
+                                    clean_lead[f] = 0
+                            else:
+                                clean_lead[f] = val
+                        self.supabase.table("leads").upsert(
+                            clean_lead,
+                            on_conflict="place_id",
+                            ignore_duplicates=True,
+                        ).execute()
+                        logger.info(f"Stored lead (anon insert-only): {lead_data.get('name')}")
+                        break
+
                     res = self.supabase.table("leads").select("*").eq("place_id", place_id).execute()
                     existing = res.data[0] if res.data else None
                     
@@ -167,8 +331,8 @@ class DatabaseManager:
                                 old_emails = [e.strip() for e in str(old_val).split(',') if e.strip() and e.strip() != "N/A"]
                                 combined = list(dict.fromkeys(old_emails + new_emails))
                                 merged["email"] = ", ".join(combined) if combined else "N/A"
-                            elif str(new_val).strip() in ["N/A", "", "None", "0"] and str(old_val).strip() not in ["N/A", "", "None", "0"]:
-                                merged[f] = old_val
+                            elif str(old_val).strip() not in ["N/A", "", "None", "0"]:
+                                merged[f] = old_val  # fill-only: never overwrite real data
                             else:
                                 merged[f] = new_val
                         
@@ -195,10 +359,21 @@ class DatabaseManager:
                         logger.info(f"Stored lead: {lead_data.get('name')}")
                     break  # Success, exit retry loop
                 except Exception as e:
+                    if is_duplicate_insert_error(e):
+                        # place_id already in Supabase: dedup working as
+                        # designed, not a failure. Local persist still runs.
+                        logger.info(
+                            f"Lead already in Supabase (duplicate place_id={place_id}); "
+                            "treating as stored."
+                        )
+                        break
                     if attempt == 3:
                         logger.error(f"Supabase lead insert failed after 3 retries: {e}. Falling back to local SQL.")
                     else:
-                        time.sleep(1.0 * attempt)
+                        try:
+                            time.sleep(1.0 * attempt)
+                        except Exception:
+                            pass
 
         # 2. Always persist locally
         return self._insert_lead_local(lead_data, fields, place_id)
@@ -206,23 +381,54 @@ class DatabaseManager:
     def get_existing_place_ids(self) -> set:
         """Fetch set of all place_ids already present in Supabase or local SQLite DB."""
         place_ids = set()
-        if self.is_supabase_connected:
-            try:
-                start = 0
-                step = 1000
-                while True:
-                    res = self.supabase.table("leads").select("place_id").range(start, start + step - 1).execute()
-                    if not res or not res.data:
-                        break
-                    for row in res.data:
-                        pid = row.get("place_id")
-                        if pid and pid != "N/A":
-                            place_ids.add(pid)
-                    if len(res.data) < step:
-                        break
-                    start += step
-            except Exception as e:
-                logger.warning(f"Error fetching existing place_ids from Supabase: {e}")
+        self.dedup_degraded = False
+        if self.insert_only_mode:
+            # Anon cannot SELECT (RLS insert-only) — don't attempt it and
+            # don't call this degraded: server-side ON CONFLICT dedup +
+            # local IDs below are the designed behavior.
+            self._log_anon_insert_only_mode()
+        elif self.is_supabase_connected:
+            last_err = None
+            for attempt in range(1, 4):
+                try:
+                    start = 0
+                    step = 1000
+                    while True:
+                        res = self.supabase.table("leads").select("place_id").range(start, start + step - 1).execute()
+                        if not res or not res.data:
+                            break
+                        for row in res.data:
+                            pid = row.get("place_id")
+                            if pid and pid != "N/A":
+                                place_ids.add(pid)
+                        if len(res.data) < step:
+                            break
+                        start += step
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+                    logger.warning(f"Existing place_id load attempt {attempt}/3 failed: {e}")
+                    if attempt < 3:
+                        time.sleep(2.0 * attempt)
+            if last_err is not None:
+                # Fail loud, not silent: proceeding as if the DB were empty
+                # re-extracts everything. Fall back to the local ID set.
+                self.dedup_degraded = True
+                hint = (
+                    "Check the configured key: an anon key runs insert-only "
+                    "mode (no SELECT needed); a service_role key is optional "
+                    "and owner-only (SUPABASE_SERVICE_KEY env or local "
+                    "config.env, never committed)."
+                    if self.supabase_key_kind in ("unknown", "none")
+                    else "A service_role key is configured but was still denied; "
+                         "check it belongs to this Supabase project."
+                )
+                logger.error(
+                    "DEDUP DEGRADED: could not load existing place_ids from "
+                    f"Supabase ({last_err}). Falling back to local SQLite "
+                    f"place IDs only; known leads may be re-checked. {hint}"
+                )
 
         try:
             with sqlite3.connect(self.db_path) as conn:
@@ -257,18 +463,31 @@ class DatabaseManager:
                             old_emails = [e.strip() for e in str(old_val).split(',') if e.strip() and e.strip() != "N/A"]
                             combined = list(dict.fromkeys(old_emails + new_emails))
                             merged_data["email"] = ", ".join(combined) if combined else "N/A"
-                        elif str(new_val).strip() in ["N/A", "", "None", "0"] and str(old_val).strip() not in ["N/A", "", "None", "0"]:
-                            merged_data[field] = old_val
+                        elif str(old_val).strip() not in ["N/A", "", "None", "0"]:
+                            merged_data[field] = old_val  # fill-only
                         else:
                             merged_data[field] = new_val
                     set_clause = ", ".join([f"{f} = ?" for f in fields])
+                    if "name_status" in cols:
+                        set_clause += ", name_status = ?"
+                        params = tuple(merged_data[f] for f in fields) + (
+                            lead_data.get("name_status", "ok"), place_id)
+                    else:
+                        params = tuple(merged_data[f] for f in fields) + (place_id,)
                     query = f"UPDATE leads SET {set_clause} WHERE place_id = ?"
-                    params = tuple(merged_data[f] for f in fields) + (place_id,)
                     cursor.execute(query, params)
                 else:
-                    placeholders = ", ".join(["?"] * len(fields))
-                    columns = ", ".join(fields)
-                    values = tuple(lead_data.get(field, "N/A") for field in fields)
+                    cursor.execute("PRAGMA table_info(leads)")
+                    cols = [c[1] for c in cursor.fetchall()]
+                    insert_fields = list(fields)
+                    if "name_status" in cols:
+                        insert_fields.append("name_status")
+                    placeholders = ", ".join(["?"] * len(insert_fields))
+                    columns = ", ".join(insert_fields)
+                    values = tuple(
+                        lead_data.get(field, "ok" if field == "name_status" else "N/A")
+                        for field in insert_fields
+                    )
                     cursor.execute(f"INSERT INTO leads ({columns}) VALUES ({placeholders})", values)
                 conn.commit()
                 return True
@@ -276,47 +495,122 @@ class DatabaseManager:
             logger.error(f"Local SQL insert failed: {e}")
             return False
 
+    def build_contacts_for_lead(self, lead_data, team_contacts=None):
+        """Cleaned, deduped contacts for a lead (team + business/owner)."""
+        return derive_contacts(lead_data, team_contacts)
+
     def insert_contact(self, contact_data):
         return self.insert_contacts([contact_data])
 
     def insert_contacts(self, contacts_list):
-        """Bulk insert contacts into Supabase (single HTTP request) and local SQLite."""
-        if not contacts_list:
-            return True
-            
-        fields = ["lead_place_id", "name", "role", "email", "phone", "linkedin"]
-        valid_contacts = []
-        for c in contacts_list:
-            lead_place_id = str(c.get("lead_place_id", "N/A")).strip()
-            if lead_place_id and lead_place_id not in ["N/A", "", "None"]:
-                clean = {f: c.get(f, "N/A") for f in fields}
-                clean["lead_place_id"] = lead_place_id
-                valid_contacts.append(clean)
-                
+        """Store contacts locally (always) and sync insert-only to Supabase.
+
+        Cleaning/dedup via reliability.dedupe_contacts (junk emails and
+        placeholder names stripped). Local persist runs first and its
+        result is the return value; Supabase sync failure is logged,
+        never fatal, and never overwrites/deletes (upsert
+        ignore-duplicates on lead_place_id+name+email). Contacts of
+        unresolved-placeholder leads are kept locally but excluded
+        from upload, matching the lead itself (also avoids FK failure
+        since that lead is not in Supabase).
+        """
+        valid_contacts = dedupe_contacts(contacts_list)
         if not valid_contacts:
             return True
 
-        if self.is_supabase_connected:
-            try:
-                self.supabase.table("contacts").insert(valid_contacts).execute()
-            except Exception as e:
-                logger.error(f"contacts bulk insert failed: {e}")
-
+        placeholder_place_ids = set()
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
-                placeholders = ", ".join(["?"] * len(fields))
-                columns = ", ".join(fields)
-                tuples_list = [tuple(c[f] for f in fields) for c in valid_contacts]
-                cursor.executemany(f"INSERT INTO contacts ({columns}) VALUES ({placeholders})", tuples_list)
+                placeholders = ", ".join(["?"] * len(CONTACT_FIELDS))
+                columns = ", ".join(CONTACT_FIELDS)
+                inserted = 0
+                for c in valid_contacts:
+                    cursor.execute(
+                        f"INSERT OR IGNORE INTO contacts ({columns}) VALUES ({placeholders})",
+                        tuple(c[f] for f in CONTACT_FIELDS),
+                    )
+                    inserted += cursor.rowcount if cursor.rowcount > 0 else 0
+                # contacts_count reflects real local contacts, not emails.
+                for place_id in {c["lead_place_id"] for c in valid_contacts}:
+                    cursor.execute(
+                        "UPDATE leads SET contacts_count = ("
+                        "SELECT COUNT(*) FROM contacts WHERE lead_place_id = ?"
+                        ") WHERE place_id = ?",
+                        (place_id, place_id),
+                    )
+                    try:
+                        row = cursor.execute(
+                            "SELECT name_status FROM leads WHERE place_id = ?",
+                            (place_id,),
+                        ).fetchone()
+                    except sqlite3.OperationalError:
+                        row = None
+                    if row and row[0] == "placeholder":
+                        placeholder_place_ids.add(place_id)
                 conn.commit()
-                return True
+            logger.info(
+                f"Contacts stored locally: {inserted} new, "
+                f"{len(valid_contacts) - inserted} duplicate(s) skipped")
         except Exception as e:
-            logger.error(f"Local contacts bulk insert failed: {e}")
+            logger.error(f"Local contacts insert failed: {e}")
             return False
 
+        sync_contacts = [
+            c for c in valid_contacts
+            if c["lead_place_id"] not in placeholder_place_ids
+        ]
+        if placeholder_place_ids:
+            logger.info(
+                "Contacts for placeholder lead(s) kept local only: "
+                f"{sorted(placeholder_place_ids)}")
+        if self.is_supabase_connected and sync_contacts:
+            try:
+                self.supabase.table("contacts").upsert(
+                    sync_contacts,
+                    on_conflict="lead_place_id,name,email",
+                    ignore_duplicates=True,
+                ).execute()
+                logger.info(f"Contacts synced (insert-only): {len(sync_contacts)}")
+            except Exception as e:
+                if is_duplicate_insert_error(e):
+                    logger.info("Contacts already in Supabase (duplicates ignored).")
+                elif "42P10" in str(e) or "no unique" in str(e).lower():
+                    # Older DB without the contacts unique index yet:
+                    # plain insert; duplicates are success, rest logged.
+                    try:
+                        self.supabase.table("contacts").insert(sync_contacts).execute()
+                    except Exception as e2:
+                        if not is_duplicate_insert_error(e2):
+                            logger.error(
+                                f"contacts sync failed (kept locally): {e2}. "
+                                "Run supabase_insert_only_rls.sql for the "
+                                "contacts unique index.")
+                else:
+                    logger.error(f"contacts sync failed (kept locally): {e}")
+        return True
+
+    def get_contacts(self, lead_place_id=None):
+        """Local contacts (all, or for one lead), newest last."""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                if lead_place_id:
+                    rows = conn.execute(
+                        "SELECT * FROM contacts WHERE lead_place_id = ? ORDER BY id",
+                        (lead_place_id,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM contacts ORDER BY id").fetchall()
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"get_contacts failed: {e}")
+            return []
+
     def get_stats(self):
-        if self.is_supabase_connected:
+        # Anon insert-only cannot SELECT counts; use local stats quietly.
+        if self.is_supabase_connected and not self.insert_only_mode:
             try:
                 total_leads = self.supabase.table("leads").select("id", count="exact").execute().count or 0
                 with_email = self.supabase.table("leads").select("id", count="exact").neq("email", "N/A").execute().count or 0
