@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS public.leads (
     workday_timing TEXT,
     is_temporarily_closed TEXT,
     address TEXT,
+    latitude TEXT,
+    longitude TEXT,
     review_keywords TEXT,
     link TEXT,
     contacts_count INT DEFAULT 0,
@@ -40,7 +42,8 @@ CREATE TABLE IF NOT EXISTS public.contacts (
     email TEXT,
     phone TEXT,
     linkedin TEXT,
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (lead_place_id, name, email)
 );
 
 -- 3. Create indexes for performance & deduplication
@@ -48,9 +51,30 @@ CREATE INDEX IF NOT EXISTS idx_leads_place_id ON public.leads(place_id);
 CREATE INDEX IF NOT EXISTS idx_leads_name_address ON public.leads(name, address);
 CREATE INDEX IF NOT EXISTS idx_contacts_lead_place_id ON public.contacts(lead_place_id);
 
--- 4. Enable Row Level Security (RLS) but allow public/anon access if using anon key
+-- 4. Row Level Security: anon is INSERT-ONLY.
+-- The shipped GUI binary carries the anon key (safe to ship): it can add
+-- new leads but can never SELECT/UPDATE/DELETE existing data. Dedup is
+-- ON CONFLICT (place_id) DO NOTHING via the UNIQUE constraint above.
+-- No service_role key is needed for normal operation. If the owner
+-- uses one, it bypasses RLS and must only live on machines the owner
+-- controls (env / local config.env) — never in the binary.
+-- Existing deployments: run supabase_insert_only_rls.sql instead; it also
+-- revokes any broader anon grants and drops the old allow-all policies.
 ALTER TABLE public.leads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.contacts ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "Allow all access to leads" ON public.leads FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Allow all access to contacts" ON public.contacts FOR ALL USING (true) WITH CHECK (true);
+REVOKE SELECT, UPDATE, DELETE ON public.leads FROM anon;
+REVOKE SELECT, UPDATE, DELETE ON public.contacts FROM anon;
+GRANT INSERT ON public.leads TO anon;
+GRANT INSERT ON public.contacts TO anon;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO anon;
+
+DROP POLICY IF EXISTS "anon insert only leads" ON public.leads;
+CREATE POLICY "anon insert only leads" ON public.leads
+    FOR INSERT TO anon
+    WITH CHECK (place_id IS NOT NULL AND place_id <> '' AND place_id <> 'N/A');
+
+DROP POLICY IF EXISTS "anon insert only contacts" ON public.contacts;
+CREATE POLICY "anon insert only contacts" ON public.contacts
+    FOR INSERT TO anon
+    WITH CHECK (lead_place_id IS NOT NULL AND lead_place_id <> '' AND lead_place_id <> 'N/A');

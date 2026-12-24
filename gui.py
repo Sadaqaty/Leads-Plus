@@ -406,6 +406,10 @@ class ModernMapsExtractor(QMainWindow):
         self.progress_detail = QLabel("System initialized. Ready for batch extraction.")
         self.progress_detail.setStyleSheet("color: #059669; font-size: 12px; font-weight: 500; background: transparent;")
         status_vbox.addWidget(self.progress_detail)
+
+        self.sync_notice_label = QLabel("New leads sync to the LeadPulse cloud database.")
+        self.sync_notice_label.setStyleSheet("color: #6B7280; font-size: 11px; font-weight: 500; background: transparent;")
+        status_vbox.addWidget(self.sync_notice_label)
         
         self.footer_layout.addLayout(status_vbox)
         self.footer_layout.addStretch()
@@ -531,9 +535,13 @@ class ModernMapsExtractor(QMainWindow):
         
         self.results.append(item)
         
-        # Track statistics
-        if item.get("email") and item.get("email") != "N/A":
-            self.email_count += 1
+        # Track statistics: "Valid Contact Details" = real contacts
+        # (team + business/owner) stored for this session's leads.
+        try:
+            self.email_count += int(item.get("contacts_count") or 0)
+        except (TypeError, ValueError):
+            if item.get("email") and item.get("email") != "N/A":
+                self.email_count += 1
         if any(item.get(s) and item.get(s) != "N/A" for s in ["linkedin", "twitter", "facebook", "youtube", "instagram"]):
             self.social_count += 1
             
