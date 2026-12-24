@@ -1,148 +1,239 @@
-name: Multi-OS Build & Publish Release
+name: Build & Release Binaries
 
+# Binaries:
+#   Windows GUI  -> LeadPulse-Installer-Setup.exe (+ MapsQueryGenerator-Windows.exe)
+#   Linux GUI    -> LeadPulse-Linux-amd64.deb / LeadPulse-Linux-x86_64.tar.gz
+#   Linux server -> LeadPulse-Server-standalone (onefile) +
+#                   LeadPulse-Linux-Server-amd64.tar.gz (onedir)
+#   macOS GUI    -> LeadPulse-Installer.dmg
+#
+# Every push/PR builds + smoke-tests; only tags (v*) and manual dispatch
+# publish a release. (Previously every main push overwrote v1.0.0-latest.)
 on:
   push:
-    branches:
-      - main
-      - master
-    tags:
-      - 'v*'
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: '3.11'
+  # Shipped config: ANON key only (insert-only RLS). Never put a
+  # service_role key in CI secrets for builds: it would ship in binaries.
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_KEY: ${{ secrets.SUPABASE_ANON_KEY || secrets.SUPABASE_KEY }}
+
 jobs:
-  build:
-    name: Build on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            asset_name: LeadPulse-Windows-Setup.exe
-            build_script: |
-              python -m pip install --upgrade pip
-              python -m pip install -r requirements.txt pyinstaller
-              export PLAYWRIGHT_BROWSERS_PATH=ms-playwright
-              python -m playwright install chromium
-              echo "SUPABASE_URL=${SUPABASE_URL}" > config.env
-              echo "SUPABASE_KEY=${SUPABASE_KEY}" >> config.env
-              PLAYWRIGHT_PATH=$(python -c "import os, playwright; print(os.path.join(os.path.dirname(playwright.__file__), 'driver'))")
-              python -m PyInstaller --noconfirm --onedir --windowed --icon=icon.ico --add-data "${PLAYWRIGHT_PATH};playwright/driver" --add-data "ms-playwright;ms-playwright" --add-data "assets;assets" --add-data "config.env;." --add-data "icon.png;." --add-data "icon.ico;." --name LeadPulse main.py
-              python -m PyInstaller --noconfirm --onefile --windowed --icon=icon.ico --name MapsQueryGenerator-Windows maps_query_generator_gui.py
-              iscc installer.iss
-          - os: ubuntu-latest
-            asset_name: LeadPulse-Linux-amd64.deb
-            build_script: |
-              python -m pip install --upgrade pip
-              python -m pip install -r requirements.txt pyinstaller
-              export PLAYWRIGHT_BROWSERS_PATH=ms-playwright
-              python -m playwright install --with-deps chromium
-              echo "SUPABASE_URL=${SUPABASE_URL}" > config.env
-              echo "SUPABASE_KEY=${SUPABASE_KEY}" >> config.env
-              PLAYWRIGHT_PATH=$(python -c "import os, playwright; print(os.path.join(os.path.dirname(playwright.__file__), 'driver'))")
-              
-              # Build Desktop GUI Binary
-              python -m PyInstaller --noconfirm --onedir --windowed --icon=icon.png --add-data "${PLAYWRIGHT_PATH}:playwright/driver" --add-data "ms-playwright:ms-playwright" --add-data "assets:assets" --add-data "config.env:." --add-data "icon.png:." --name LeadPulse main.py
-              
-              # Build Purely Standalone Single-File Headless VPS Binary (No GUI/PySide6 dependency, single executable)
-              python -m PyInstaller --noconfirm --onefile --console --add-data "${PLAYWRIGHT_PATH}:playwright/driver" --add-data "assets:assets" --add-data "config.env:." --exclude-module PySide6 --exclude-module shiboken6 --name LeadPulse-Server-standalone main.py
-
-              # Build Headless Server Binary (Console mode for Ubuntu VPS, no Qt/PySide6 dependency)
-              python -m PyInstaller --noconfirm --onedir --console --add-data "${PLAYWRIGHT_PATH}:playwright/driver" --add-data "ms-playwright:ms-playwright" --add-data "assets:assets" --add-data "config.env:." --exclude-module PySide6 --exclude-module shiboken6 --name LeadPulse-Server main.py
-              
-              # Build Standalone Query Generator GUI for Linux
-              python -m PyInstaller --noconfirm --onefile --windowed --icon=icon.png --name MapsQueryGenerator-Linux maps_query_generator_gui.py
-
-              # Build Debian Package (.deb)
-              mkdir -p deb_pkg/opt/leadpulse
-              mkdir -p deb_pkg/usr/share/applications
-              mkdir -p deb_pkg/usr/share/pixmaps
-              mkdir -p deb_pkg/DEBIAN
-              
-              cp -r dist/LeadPulse/* deb_pkg/opt/leadpulse/
-              cp icon.png deb_pkg/usr/share/pixmaps/leadpulse.png
-              
-              cat << 'EOF' > deb_pkg/DEBIAN/control
-              Package: leadpulse
-              Version: 1.0.0
-              Section: utils
-              Priority: optional
-              Architecture: amd64
-              Maintainer: Fixare Studio <contact@fixare.studio>
-              Description: LeadPulse Google Maps Extractor
-               Industrial Google Maps intelligence scraping software built by Fixare Studio.
-              EOF
-              
-              cat << 'EOF' > deb_pkg/usr/share/applications/leadpulse.desktop
-              [Desktop Entry]
-              Name=LeadPulse Enterprise
-              Comment=Google Maps Lead Generation Tool by Fixare Studio
-              Exec=/opt/leadpulse/LeadPulse
-              Icon=leadpulse
-              Terminal=false
-              Type=Application
-              Categories=Utility;Development;
-              EOF
-              
-              chmod 755 deb_pkg/DEBIAN/control deb_pkg/usr/share/applications/leadpulse.desktop
-              dpkg-deb --build deb_pkg dist/LeadPulse-Linux-amd64.deb
-              cd dist && tar -czvf LeadPulse-Linux-x86_64.tar.gz LeadPulse
-              tar -czvf LeadPulse-Linux-Server-amd64.tar.gz LeadPulse-Server
-
-          - os: macos-latest
-            asset_name: LeadPulse-macOS.dmg
-            build_script: |
-              python -m pip install --upgrade pip
-              python -m pip install -r requirements.txt pyinstaller
-              python -m playwright install chromium
-              echo "SUPABASE_URL=${SUPABASE_URL}" > config.env
-              echo "SUPABASE_KEY=${SUPABASE_KEY}" >> config.env
-              PLAYWRIGHT_PATH=$(python -c "import os, playwright; print(os.path.join(os.path.dirname(playwright.__file__), 'driver'))")
-              python -m PyInstaller --noconfirm --windowed --icon=icon.icns --add-data "${PLAYWRIGHT_PATH}:playwright/driver" --add-data "assets:assets" --add-data "config.env:." --add-data "icon.png:." --name LeadPulse main.py
-              python -m PyInstaller --noconfirm --onefile --windowed --icon=icon.icns --name MapsQueryGenerator-macOS maps_query_generator_gui.py
-
-              # Build macOS DMG Installer natively
-              hdiutil create -volname "LeadPulse Installer" -srcfolder "dist/LeadPulse.app" -ov -format UDZO "dist/LeadPulse-Installer.dmg"
-              cd dist && zip -r LeadPulse-macOS.zip LeadPulse.app
-
+  test:
+    name: Offline tests
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-
-      - name: Build Executable / Installer
-        shell: bash
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install server deps (no GUI libs)
         run: |
-          ${{ matrix.build_script }}
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-server.txt
+      - name: Run tests
+        run: python -m unittest test_reliability test_binary_organization -v
 
-      - name: Create Release & Upload Assets
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+  build-windows:
+    name: Windows GUI
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          tag_name: ${{ github.ref_name == 'main' && 'v1.0.0-latest' || github.ref_name == 'master' && 'v1.0.0-latest' || github.ref_name }}
-          name: LeadPulse Enterprise Extractor (${{ github.ref_name }})
-          draft: false
-          prerelease: false
-          files: |
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install GUI deps + Chromium
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-gui.txt pyinstaller
+          export PLAYWRIGHT_BROWSERS_PATH=ms-playwright
+          python -m playwright install chromium
+      - name: Write shipped anon config
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import os, sys
+          sys.path.insert(0, '.')
+          from database import supabase_key_kind
+          kind = supabase_key_kind(os.environ.get('SUPABASE_KEY',''))
+          if kind == 'service_role':
+              sys.exit('REFUSING BUILD: SUPABASE_KEY secret is service_role; shipped binaries must carry anon insert-only key only')
+          if kind == 'none':
+              print('WARNING: no Supabase secret set; binary ships without cloud config')
+          print('Supabase key kind for shipped config:', kind)
+          PYEOF
+          printf 'SUPABASE_URL=%s\nSUPABASE_KEY=%s\n' "$SUPABASE_URL" "$SUPABASE_KEY" > config.env
+      - name: Build GUI + query generator
+        shell: bash
+        run: |
+          python build_exe.py --gui --query-generator
+          mv dist/MapsQueryGenerator.exe dist/MapsQueryGenerator-Windows.exe
+      - name: Build installer
+        shell: bash
+        run: iscc installer.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
             dist_installer/LeadPulse-Installer-Setup.exe
+            dist/MapsQueryGenerator-Windows.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux GUI + Server
+    # Pinned: PyInstaller doesn't bundle glibc; ubuntu-latest binaries
+    # won't run on older VPS distros (22.04/Debian 11 class).
+    runs-on: ubuntu-22.04
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install GUI deps + Chromium
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-gui.txt pyinstaller
+          export PLAYWRIGHT_BROWSERS_PATH=ms-playwright
+          python -m playwright install --with-deps chromium
+      - name: Write shipped anon config
+        run: |
+          python3 - <<'PYEOF'
+          import os, sys
+          sys.path.insert(0, '.')
+          from database import supabase_key_kind
+          kind = supabase_key_kind(os.environ.get('SUPABASE_KEY',''))
+          if kind == 'service_role':
+              sys.exit('REFUSING BUILD: SUPABASE_KEY secret is service_role; shipped binaries must carry anon insert-only key only')
+          if kind == 'none':
+              print('WARNING: no Supabase secret set; binary ships without cloud config')
+          print('Supabase key kind for shipped config:', kind)
+          PYEOF
+          printf 'SUPABASE_URL=%s\nSUPABASE_KEY=%s\n' "$SUPABASE_URL" "$SUPABASE_KEY" > config.env
+      - name: Build server first (proves no-GUI bundle), then GUI
+        run: |
+          python build_exe.py --server --server-standalone --gui --query-generator
+          mv dist/MapsQueryGenerator dist/MapsQueryGenerator-Linux
+      - name: Smoke server binaries (no Maps/Supabase contact)
+        run: |
+          ./dist/LeadPulse-Server/LeadPulse-Server --help
+          ./dist/LeadPulse-Server-standalone --help
+          ./dist/LeadPulse-Server-standalone --file /nonexistent.txt && exit 1 || echo "invalid-file exit OK"
+      - name: Package .deb + tarballs
+        run: |
+          mkdir -p deb_pkg/opt/leadpulse deb_pkg/usr/share/applications deb_pkg/usr/share/pixmaps deb_pkg/DEBIAN
+          cp -r dist/LeadPulse/* deb_pkg/opt/leadpulse/
+          cp icon.png deb_pkg/usr/share/pixmaps/leadpulse.png
+          cat > deb_pkg/DEBIAN/control <<'EOF'
+          Package: leadpulse
+          Version: 1.0.0
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Depends: libnss3, libxcb-cursor0, libxkbcommon0, libgl1, libegl1, libfontconfig1, libdbus-1-3
+          Maintainer: Fixare Studio <contact@fixare.studio>
+          Description: LeadPulse Google Maps Extractor
+           Industrial Google Maps intelligence scraping software built by Fixare Studio.
+          EOF
+          cat > deb_pkg/usr/share/applications/leadpulse.desktop <<'EOF'
+          [Desktop Entry]
+          Name=LeadPulse Enterprise
+          Comment=Google Maps Lead Generation Tool by Fixare Studio
+          Exec=/opt/leadpulse/LeadPulse
+          Icon=leadpulse
+          Terminal=false
+          Type=Application
+          Categories=Utility;Development;
+          EOF
+          chmod 755 deb_pkg/DEBIAN/control deb_pkg/usr/share/applications/leadpulse.desktop
+          dpkg-deb --build deb_pkg dist/LeadPulse-Linux-amd64.deb
+          tar -czf dist/LeadPulse-Linux-x86_64.tar.gz -C dist LeadPulse
+          tar -czf dist/LeadPulse-Linux-Server-amd64.tar.gz -C dist LeadPulse-Server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
             dist/LeadPulse-Linux-amd64.deb
             dist/LeadPulse-Linux-x86_64.tar.gz
             dist/LeadPulse-Linux-Server-amd64.tar.gz
             dist/LeadPulse-Server-standalone
+            dist/MapsQueryGenerator-Linux
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS GUI
+    runs-on: macos-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install GUI deps + Chromium
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-gui.txt pyinstaller
+          export PLAYWRIGHT_BROWSERS_PATH=ms-playwright
+          python -m playwright install chromium
+      - name: Write shipped anon config
+        run: |
+          python3 - <<'PYEOF'
+          import os, sys
+          sys.path.insert(0, '.')
+          from database import supabase_key_kind
+          kind = supabase_key_kind(os.environ.get('SUPABASE_KEY',''))
+          if kind == 'service_role':
+              sys.exit('REFUSING BUILD: SUPABASE_KEY secret is service_role; shipped binaries must carry anon insert-only key only')
+          if kind == 'none':
+              print('WARNING: no Supabase secret set; binary ships without cloud config')
+          print('Supabase key kind for shipped config:', kind)
+          PYEOF
+          printf 'SUPABASE_URL=%s\nSUPABASE_KEY=%s\n' "$SUPABASE_URL" "$SUPABASE_KEY" > config.env
+      - name: Build GUI + query generator
+        run: |
+          python build_exe.py --gui --query-generator
+          mv dist/MapsQueryGenerator dist/MapsQueryGenerator-macOS
+          hdiutil create -volname "LeadPulse Installer" -srcfolder "dist/LeadPulse.app" -ov -format UDZO "dist/LeadPulse-Installer.dmg"
+          (cd dist && zip -r LeadPulse-macOS.zip LeadPulse.app)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
             dist/LeadPulse-Installer.dmg
             dist/LeadPulse-macOS.zip
-            dist/MapsQueryGenerator-Windows.exe
-            dist/MapsQueryGenerator-Linux
             dist/MapsQueryGenerator-macOS
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0-latest' }}
+          name: LeadPulse Enterprise Extractor (${{ github.ref_name }})
+          fail_on_unmatched_files: true
+          files: artifacts/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
