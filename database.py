@@ -98,7 +98,8 @@ def load_supabase_config(base_dir, config_paths=None):
 
     Anon (RLS: INSERT policy, no SELECT/UPDATE/DELETE) is all the
     shipped GUI binary and workers need: dedup is local IDs plus
-    ON CONFLICT DO NOTHING. A service_role key is OPTIONAL, owner-only
+    plain INSERT (duplicate 409 = already stored). A service_role key
+    is OPTIONAL, owner-only
     (full SELECT dedup / fill-only merge), and must only come from
     environment or a local config.env — never commit it, never log it,
     never embed it in a distributed binary. Nothing requires it.
@@ -181,9 +182,10 @@ class DatabaseManager:
     def insert_only_mode(self):
         """Anon key: RLS allows INSERT only (no SELECT/UPDATE/DELETE).
 
-        This is the shipped-GUI mode. Dedup happens server-side via
-        ON CONFLICT (place_id) DO NOTHING plus the local ID set; the
-        existing-place-IDs SELECT is skipped instead of failing.
+        This is the shipped-GUI mode. Dedup is a plain INSERT whose
+        duplicate-place_id 409 counts as stored, plus the local ID set;
+        the existing-place-IDs SELECT is skipped instead of failing.
+        (ON CONFLICT upserts need SELECT under RLS -> 42501.)
         """
         return self.is_supabase_connected and self.supabase_key_kind == "anon"
 
@@ -191,7 +193,7 @@ class DatabaseManager:
         if not self._anon_mode_logged:
             self._anon_mode_logged = True
             logger.info(
-                "anon insert-only mode: dedup via ON CONFLICT, "
+                "anon insert-only mode: plain-insert dedup (409 = stored), "
                 "local ID fallback active"
             )
 
@@ -339,10 +341,12 @@ class DatabaseManager:
             for attempt in range(1, 4):
                 try:
                     if self.insert_only_mode:
-                        # Anon cannot SELECT/UPDATE (RLS insert-only):
-                        # upsert with ignore-duplicates = ON CONFLICT
-                        # (place_id) DO NOTHING. Already-known leads are
-                        # skipped server-side, never overwritten.
+                        # Anon cannot SELECT/UPDATE (RLS insert-only).
+                        # Plain INSERT only: an ON CONFLICT upsert needs
+                        # SELECT on the arbiter under RLS and fails 42501
+                        # (proven live on v1.0.3). A duplicate place_id
+                        # returns 409/23505, treated as success below;
+                        # already-known leads are never overwritten.
                         clean_lead = {}
                         for f in fields:
                             val = lead_data.get(f, "N/A")
@@ -353,10 +357,8 @@ class DatabaseManager:
                                     clean_lead[f] = 0
                             else:
                                 clean_lead[f] = val
-                        self.supabase.table("leads").upsert(
+                        self.supabase.table("leads").insert(
                             clean_lead,
-                            on_conflict="place_id",
-                            ignore_duplicates=True,
                             returning=RETURNING_MINIMAL,
                         ).execute()
                         logger.info(f"Stored lead (anon insert-only): {lead_data.get('name')}")
@@ -436,7 +438,7 @@ class DatabaseManager:
         self.dedup_degraded = False
         if self.insert_only_mode:
             # Anon cannot SELECT (RLS insert-only) — don't attempt it and
-            # don't call this degraded: server-side ON CONFLICT dedup +
+            # don't call this degraded: duplicate-409 dedup +
             # local IDs below are the designed behavior.
             self._log_anon_insert_only_mode()
         elif self.is_supabase_connected:
@@ -560,8 +562,11 @@ class DatabaseManager:
         Cleaning/dedup via reliability.dedupe_contacts (junk emails and
         placeholder names stripped). Local persist runs first and its
         result is the return value; Supabase sync failure is logged,
-        never fatal, and never overwrites/deletes (upsert
-        ignore-duplicates on lead_place_id+name+email). Contacts of
+        never fatal, and never overwrites/deletes. Anon insert-only
+        sync is a plain INSERT per contact (ON CONFLICT needs SELECT
+        under RLS -> 42501); a duplicate contact is success and never
+        blocks the rest of the batch. Service-key mode keeps the
+        ignore-duplicates upsert. Contacts of
         unresolved-placeholder leads are kept locally but excluded
         from upload, matching the lead itself (also avoids FK failure
         since that lead is not in Supabase).
@@ -616,7 +621,23 @@ class DatabaseManager:
             logger.info(
                 "Contacts for placeholder lead(s) kept local only: "
                 f"{sorted(placeholder_place_ids)}")
-        if self.is_supabase_connected and sync_contacts:
+        if self.is_supabase_connected and sync_contacts and self.insert_only_mode:
+            synced = duplicates = 0
+            for contact in sync_contacts:
+                try:
+                    self.supabase.table("contacts").insert(
+                        contact, returning=RETURNING_MINIMAL).execute()
+                    synced += 1
+                except Exception as e:
+                    if is_duplicate_insert_error(e):
+                        duplicates += 1  # already synced: success
+                    else:
+                        logger.error(
+                            f"contacts sync failed (kept locally): {e}")
+            logger.info(
+                f"Contacts synced (anon plain insert): {synced} new, "
+                f"{duplicates} duplicate(s) already present")
+        elif self.is_supabase_connected and sync_contacts:
             try:
                 self.supabase.table("contacts").upsert(
                     sync_contacts,

@@ -46,6 +46,12 @@ class TestServerNoGui(unittest.TestCase):
                 main_mod.build_parser().parse_args(argv)
             self.assertEqual(cm.exception.code, 2)
 
+    def test_no_deep_crawl_flag_defaults_on(self):
+        p = main_mod.build_parser()
+        self.assertFalse(p.parse_args(["--query", "x"]).no_deep_crawl)
+        self.assertTrue(
+            p.parse_args(["--query", "x", "--no-deep-crawl"]).no_deep_crawl)
+
     def test_decide_mode(self):
         p = main_mod.build_parser()
         self.assertEqual(main_mod.decide_mode(p.parse_args(["--gui"]),

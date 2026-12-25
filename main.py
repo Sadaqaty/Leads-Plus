@@ -64,6 +64,10 @@ Examples:
                         help="Disable proxies, connect directly")
     parser.add_argument("--db-path", type=str,
                         help="Local SQLite path (default: $LEADPULSE_DB_PATH or <data-dir>/leads.db)")
+    parser.add_argument("--no-deep-crawl", action="store_true",
+                        help="Never visit lead websites: Google Maps extraction "
+                             "+ Supabase sync only (emails/socials come from a "
+                             "separate enrichment run). Default: deep-crawl on.")
     parser.add_argument("--idle", action="store_true",
                         help="Stay running after the batch finishes (tmux log viewing). "
                              "Default: exit when done, for systemd/CI/automation.")
@@ -127,6 +131,7 @@ def run_cli_mode(args):
     print(f" 📌 Total Queries to Extract : {len(queries)}")
     print(f" 🎯 Max Results per Query   : {max_res_display}")
     print(f" 💾 CSV Export Path         : {os.path.abspath(output_path)}")
+    print(f" 🕷️ Deep Crawl              : {'OFF (--no-deep-crawl)' if args.no_deep_crawl else 'ON'}")
     print("=" * 75 + "\n")
 
     logs_dir = os.path.join(app_paths.data_dir(), "logs")
@@ -143,7 +148,8 @@ def run_cli_mode(args):
 
     db = DatabaseManager(db_path=args.db_path)
     scraper = MapsScraper(proxy_list=args.proxy, proxy_file=args.proxy_file,
-                          no_proxy=args.no_proxy, db=db)
+                          no_proxy=args.no_proxy, db=db,
+                          deep_crawl=not args.no_deep_crawl)
     total_extracted = 0
 
     async def cli_callback(item, meta):

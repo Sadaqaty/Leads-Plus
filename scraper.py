@@ -11,7 +11,7 @@ from database import DatabaseManager
 from reliability import (
     CheckpointStore, PlaceTimer, QueryRetryStore,
     atomic_write_text, classify_query_outcome, derive_contacts,
-    resolve_place_name,
+    resolve_place_name, should_deep_crawl,
 )
 from email_validator import validate_email, EmailNotValidError
 import phonenumbers
@@ -1046,7 +1046,9 @@ class ProxyManager:
             logger.warning(f"Marked proxy as unhealthy: {proxy['server']}")
 
 class MapsScraper:
-    def __init__(self, proxy_list=None, proxy_file=None, no_proxy=False, db=None):
+    def __init__(self, proxy_list=None, proxy_file=None, no_proxy=False, db=None,
+                 deep_crawl=True):
+        self.deep_crawl = deep_crawl
         self.results = []
         self.dropped_places = 0
         self.dedup_degraded = False
@@ -1376,7 +1378,7 @@ class MapsScraper:
                                     phones = set()
                                     socials = {}
 
-                                    if website != "N/A" and website.startswith("http"):
+                                    if should_deep_crawl(self.deep_crawl, website):
                                         logger.info(f"Deep crawling website: {website}")
                                         crawler = DeepCrawler(browser, context=context)
                                         try:
@@ -1391,6 +1393,11 @@ class MapsScraper:
                                         except Exception as crawl_err:
                                             logger.warning(f"Deep crawl exception for {website}: {crawl_err}")
                                             contacts, emails, phones, socials = [], set(), set(), {}
+
+                                    elif website != "N/A" and website.startswith("http"):
+                                        logger.debug(
+                                            "Deep crawl disabled (--no-deep-crawl); "
+                                            f"skipping lead website: {website}")
 
                                     # Enrich item with deep crawl results.
                                     # Keep every valid email (comma-joined, as
