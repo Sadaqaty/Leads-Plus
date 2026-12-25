@@ -4,7 +4,7 @@ import re
 import time
 import logging
 from geopy.geocoders import Nominatim
-from database import DatabaseManager
+from database import RETURNING_MINIMAL, DatabaseManager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -85,7 +85,7 @@ def geocode_supabase_leads():
                 supabase.table("leads").update({
                     "latitude": lat_str,
                     "longitude": lng_str
-                }).eq("place_id", place_id).execute()
+                }, returning=RETURNING_MINIMAL).eq("place_id", place_id).execute()
 
                 logger.info(f" Successfully enriched {name} in Supabase -> Lat: {lat_str}, Lng: {lng_str}")
             else:

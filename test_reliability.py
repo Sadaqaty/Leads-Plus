@@ -305,12 +305,12 @@ class _RecordingTable:
     def range(self, *a, **k):
         return self
 
-    def insert(self, payload):
-        self.recorder.append(("insert", payload, {}))
+    def insert(self, payload, **k):
+        self.recorder.append(("insert", payload, k))
         return self
 
-    def update(self, payload):
-        self.recorder.append(("update", payload, {}))
+    def update(self, payload, **k):
+        self.recorder.append(("update", payload, k))
         return self
 
     def upsert(self, payload, **k):
@@ -364,6 +364,10 @@ class TestAnonInsertOnlyMode(unittest.TestCase):
             upsert = [c for c in mgr.supabase.calls if c[0] == "upsert"][0]
             self.assertEqual(upsert[2].get("on_conflict"), "place_id")
             self.assertTrue(upsert[2].get("ignore_duplicates"))
+            # return=representation needs SELECT (RLS-denied for anon):
+            # writes must request returning minimal (v1.0.2 live bug).
+            from database import RETURNING_MINIMAL
+            self.assertEqual(upsert[2].get("returning"), RETURNING_MINIMAL)
 
     def test_anon_get_existing_ids_skips_select_not_degraded(self):
         with tempfile.TemporaryDirectory() as d:
@@ -406,6 +410,28 @@ class TestAnonInsertOnlyMode(unittest.TestCase):
                 self.assertEqual(
                     conn.execute("SELECT COUNT(*) FROM leads WHERE place_id='dup1'").fetchone()[0], 1)
 
+    def test_permission_denied_42501_fails_fast_no_retry(self):
+        with tempfile.TemporaryDirectory() as d:
+            mgr = self._manager(d, "anon")
+            err = RuntimeError(
+                "permission denied for table leads (42501) "
+                "hint: GRANT SELECT ON public.leads TO anon")
+            mgr.supabase = _RecordingSupabase(error=err)
+            ok = mgr.insert_lead({"place_id": "p1", "name": "Denied Biz", "link": "x"})
+            self.assertTrue(ok)  # local persist still runs
+            # exactly one attempt: permission errors are not retried
+            self.assertEqual(len([c for c in mgr.supabase.calls if c[0] == "upsert"]), 1)
+            with sqlite3.connect(os.path.join(d, "leads.db")) as conn:
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM leads WHERE place_id='p1'").fetchone()[0], 1)
+
+    def test_is_permission_error(self):
+        from database import is_permission_error
+
+        self.assertTrue(is_permission_error(RuntimeError("42501 permission denied")))
+        self.assertFalse(is_permission_error(RuntimeError("23505 duplicate key")))
+        self.assertFalse(is_permission_error(RuntimeError("connection timed out")))
+
     def test_service_key_mode_unchanged_select_then_insert(self):
         with tempfile.TemporaryDirectory() as d:
             mgr = self._manager(d, "service_role")
@@ -417,6 +443,9 @@ class TestAnonInsertOnlyMode(unittest.TestCase):
             self.assertIn("select", kinds)
             self.assertIn("insert", kinds)
             self.assertNotIn("upsert", kinds)
+            from database import RETURNING_MINIMAL
+            insert = [c for c in mgr.supabase.calls if c[0] == "insert"][0]
+            self.assertEqual(insert[2].get("returning"), RETURNING_MINIMAL)
 
     def test_is_duplicate_insert_error(self):
         from database import is_duplicate_insert_error
@@ -537,6 +566,8 @@ class TestContacts(unittest.TestCase):
             self.assertEqual(upsert[2].get("on_conflict"),
                              "lead_place_id,name,email")
             self.assertTrue(upsert[2].get("ignore_duplicates"))
+            from database import RETURNING_MINIMAL
+            self.assertEqual(upsert[2].get("returning"), RETURNING_MINIMAL)
             self.assertEqual(upsert[1][0]["email"], "hi@cafetwo.com")
 
     def test_placeholder_lead_contacts_local_only_not_synced(self):
