@@ -9,6 +9,17 @@ try:
     from supabase import create_client
 except Exception:  # supabase is optional: local-only mode must still run
     create_client = None
+try:
+    from postgrest.types import ReturnMethod
+
+    # supabase-py v2 defaults writes to Prefer: return=representation,
+    # whose RETURNING clause needs SELECT. Anon insert-only RLS grants
+    # INSERT only, so every write must ask for return=minimal or it
+    # fails 42501 (verified live on v1.0.2). No caller uses returned
+    # rows, so minimal is used in service-key mode too.
+    RETURNING_MINIMAL = ReturnMethod.minimal
+except Exception:  # postgrest absent: local-only mode, value never sent
+    RETURNING_MINIMAL = "minimal"
 import app_paths
 from reliability import CONTACT_FIELDS, dedupe_contacts, derive_contacts, resolve_place_name
 
@@ -62,6 +73,23 @@ def is_duplicate_insert_error(exc):
         or "23505" in text
         or "duplicate key" in text
         or "already exists" in text
+    )
+
+
+def is_permission_error(exc):
+    """True for RLS/grant denial (Postgres 42501 / HTTP 401/403).
+
+    Retrying cannot fix a permission denial; fail fast instead of
+    burning ~32s/lead on retries that will never succeed.
+    """
+    text = str(exc).lower()
+    code = str(getattr(exc, "code", "") or "")
+    status = str(getattr(exc, "status", "") or getattr(exc, "status_code", "") or "")
+    return (
+        code == "42501"
+        or status in ("401", "403")
+        or "42501" in text
+        or "permission denied" in text
     )
 
 
@@ -329,6 +357,7 @@ class DatabaseManager:
                             clean_lead,
                             on_conflict="place_id",
                             ignore_duplicates=True,
+                            returning=RETURNING_MINIMAL,
                         ).execute()
                         logger.info(f"Stored lead (anon insert-only): {lead_data.get('name')}")
                         break
@@ -356,7 +385,7 @@ class DatabaseManager:
                         except (ValueError, TypeError):
                             merged["contacts_count"] = 0
 
-                        self.supabase.table("leads").update(merged).eq("place_id", place_id).execute()
+                        self.supabase.table("leads").update(merged, returning=RETURNING_MINIMAL).eq("place_id", place_id).execute()
                         logger.info(f"Merged lead in Supabase: {lead_data.get('name')}")
                     else:
                         clean_lead = {}
@@ -370,7 +399,7 @@ class DatabaseManager:
                             else:
                                 clean_lead[f] = val
 
-                        self.supabase.table("leads").insert(clean_lead).execute()
+                        self.supabase.table("leads").insert(clean_lead, returning=RETURNING_MINIMAL).execute()
                         logger.info(f"Stored lead: {lead_data.get('name')}")
                     break  # Success, exit retry loop
                 except Exception as e:
@@ -381,6 +410,14 @@ class DatabaseManager:
                             f"Lead already in Supabase (duplicate place_id={place_id}); "
                             "treating as stored."
                         )
+                        break
+                    if is_permission_error(e):
+                        # RLS/grant denial: retries cannot succeed.
+                        # Fail fast, keep the lead locally.
+                        logger.error(
+                            f"Supabase lead insert denied ({e}); not retrying. "
+                            "Check insert-only RLS policy / key kind. "
+                            "Lead kept locally.")
                         break
                     if attempt == 3:
                         logger.error(f"Supabase lead insert failed after 3 retries: {e}. Falling back to local SQL.")
@@ -585,6 +622,7 @@ class DatabaseManager:
                     sync_contacts,
                     on_conflict="lead_place_id,name,email",
                     ignore_duplicates=True,
+                    returning=RETURNING_MINIMAL,
                 ).execute()
                 logger.info(f"Contacts synced (insert-only): {len(sync_contacts)}")
             except Exception as e:
@@ -594,7 +632,7 @@ class DatabaseManager:
                     # Older DB without the contacts unique index yet:
                     # plain insert; duplicates are success, rest logged.
                     try:
-                        self.supabase.table("contacts").insert(sync_contacts).execute()
+                        self.supabase.table("contacts").insert(sync_contacts, returning=RETURNING_MINIMAL).execute()
                     except Exception as e2:
                         if not is_duplicate_insert_error(e2):
                             logger.error(
