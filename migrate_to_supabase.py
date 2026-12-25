@@ -14,8 +14,8 @@ def migrate_to_supabase(csv_file=None, db_file=None, batch_size=25):
 
     Works with the default anon insert-only key (no service key needed):
     leads/contacts go through DatabaseManager, so anon mode inserts
-    missing rows with ON CONFLICT DO NOTHING (existing rows are left
-    untouched — anon cannot UPDATE), while an optional owner
+    missing rows with plain INSERT (duplicates = success, existing
+    rows are left untouched — anon cannot UPDATE), while an optional owner
     service_role key additionally fill-merges existing rows. Contacts
     are cleaned/deduped the same way as live extraction. Nothing is
     ever deleted or overwritten with worse data.

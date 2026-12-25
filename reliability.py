@@ -203,6 +203,14 @@ class CheckpointStore(_JsonStore):
         return len(self._completed)
 
 
+def should_deep_crawl(enabled, website):
+    """Deep-crawl gate: --no-deep-crawl means the worker never visits a
+    lead's own website (Maps + Supabase domains only). Default enabled
+    preserves existing GUI/server behavior."""
+    return bool(enabled) and isinstance(website, str) \
+        and website.startswith("http")
+
+
 class PlaceTimer:
     """Per-place stage timings + budget, for the <=15s median target."""
 

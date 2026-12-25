@@ -350,7 +350,7 @@ class TestAnonInsertOnlyMode(unittest.TestCase):
         mgr.supabase_key_kind = kind
         return mgr
 
-    def test_anon_insert_uses_ignore_duplicates_upsert_no_select(self):
+    def test_anon_insert_uses_plain_insert_no_upsert_no_select(self):
         with tempfile.TemporaryDirectory() as d:
             mgr = self._manager(d, "anon")
             mgr.supabase = _RecordingSupabase()
@@ -358,16 +358,18 @@ class TestAnonInsertOnlyMode(unittest.TestCase):
             ok = mgr.insert_lead({"place_id": "a1", "name": "Anon Biz", "link": "x"})
             self.assertTrue(ok)
             kinds = [c[0] for c in mgr.supabase.calls]
-            self.assertIn("upsert", kinds)
+            # Plain INSERT only: ON CONFLICT upsert needs SELECT on the
+            # arbiter under RLS and fails 42501 (v1.0.3 live bug).
+            self.assertIn("insert", kinds)
+            self.assertNotIn("upsert", kinds)
             self.assertNotIn("select", kinds)
             self.assertNotIn("update", kinds)
-            upsert = [c for c in mgr.supabase.calls if c[0] == "upsert"][0]
-            self.assertEqual(upsert[2].get("on_conflict"), "place_id")
-            self.assertTrue(upsert[2].get("ignore_duplicates"))
+            insert = [c for c in mgr.supabase.calls if c[0] == "insert"][0]
+            self.assertNotIn("on_conflict", insert[2])
             # return=representation needs SELECT (RLS-denied for anon):
             # writes must request returning minimal (v1.0.2 live bug).
             from database import RETURNING_MINIMAL
-            self.assertEqual(upsert[2].get("returning"), RETURNING_MINIMAL)
+            self.assertEqual(insert[2].get("returning"), RETURNING_MINIMAL)
 
     def test_anon_get_existing_ids_skips_select_not_degraded(self):
         with tempfile.TemporaryDirectory() as d:
@@ -404,8 +406,8 @@ class TestAnonInsertOnlyMode(unittest.TestCase):
                 db_mod.time.sleep = orig_sleep
             self.assertTrue(ok)
             self.assertTrue(any("already in Supabase" in line for line in logs.output))
-            # exactly one upsert attempt: no retries on duplicate
-            self.assertEqual(len([c for c in mgr.supabase.calls if c[0] == "upsert"]), 1)
+            # exactly one insert attempt: no retries on duplicate
+            self.assertEqual(len([c for c in mgr.supabase.calls if c[0] == "insert"]), 1)
             with sqlite3.connect(os.path.join(d, "leads.db")) as conn:
                 self.assertEqual(
                     conn.execute("SELECT COUNT(*) FROM leads WHERE place_id='dup1'").fetchone()[0], 1)
@@ -420,7 +422,7 @@ class TestAnonInsertOnlyMode(unittest.TestCase):
             ok = mgr.insert_lead({"place_id": "p1", "name": "Denied Biz", "link": "x"})
             self.assertTrue(ok)  # local persist still runs
             # exactly one attempt: permission errors are not retried
-            self.assertEqual(len([c for c in mgr.supabase.calls if c[0] == "upsert"]), 1)
+            self.assertEqual(len([c for c in mgr.supabase.calls if c[0] == "insert"]), 1)
             with sqlite3.connect(os.path.join(d, "leads.db")) as conn:
                 self.assertEqual(
                     conn.execute("SELECT COUNT(*) FROM leads WHERE place_id='p1'").fetchone()[0], 1)
@@ -549,7 +551,7 @@ class TestContacts(unittest.TestCase):
                 ).fetchone()[0]
             self.assertEqual(count, 2)
 
-    def test_anon_contacts_sync_ignore_duplicates_no_select(self):
+    def test_anon_contacts_sync_plain_insert_per_row_no_select(self):
         with tempfile.TemporaryDirectory() as d:
             mgr = self._manager(d, kind="anon")
             mgr.insert_lead({"place_id": "c2", "name": "Cafe Two", "link": "x"})
@@ -559,16 +561,67 @@ class TestContacts(unittest.TestCase):
                  "role": "Business contact", "email": "hi@cafetwo.com"}])
             self.assertTrue(ok)
             kinds = [c[0] for c in mgr.supabase.calls]
-            self.assertIn("upsert", kinds)
+            self.assertIn("insert", kinds)
+            self.assertNotIn("upsert", kinds)
             self.assertNotIn("select", kinds)
             self.assertNotIn("update", kinds)
-            upsert = [c for c in mgr.supabase.calls if c[0] == "upsert"][0]
-            self.assertEqual(upsert[2].get("on_conflict"),
-                             "lead_place_id,name,email")
-            self.assertTrue(upsert[2].get("ignore_duplicates"))
+            insert = [c for c in mgr.supabase.calls if c[0] == "insert"][0]
+            self.assertNotIn("on_conflict", insert[2])
             from database import RETURNING_MINIMAL
-            self.assertEqual(upsert[2].get("returning"), RETURNING_MINIMAL)
-            self.assertEqual(upsert[1][0]["email"], "hi@cafetwo.com")
+            self.assertEqual(insert[2].get("returning"), RETURNING_MINIMAL)
+            self.assertEqual(insert[1]["email"], "hi@cafetwo.com")
+
+    def test_anon_contact_duplicate_does_not_block_rest_of_batch(self):
+        # Per-row plain insert: contact #1 already in Supabase (409)
+        # must not stop contact #2 from syncing (a batch insert would).
+        with tempfile.TemporaryDirectory() as d:
+            mgr = self._manager(d, kind="anon")
+            mgr.insert_lead({"place_id": "c3", "name": "Cafe Three", "link": "x"})
+
+            class _DupFirstTable:
+                def __init__(self, calls):
+                    self.calls = calls
+                    self._payload = None
+
+                def insert(self, payload, **k):
+                    self.calls.append(("insert", payload, k))
+                    self._payload = payload
+                    return self
+
+                def execute(self):
+                    if self._payload["email"] == "dup@cafethree.com":
+                        raise RuntimeError(
+                            "duplicate key value violates unique "
+                            "constraint (23505)")
+                    return types.SimpleNamespace(data=[])
+
+            class _DupFirstSupabase:
+                def __init__(self):
+                    self.calls = []
+
+                def table(self, name):
+                    self.calls.append(("table", name, {}))
+                    return _DupFirstTable(self.calls)
+
+            mgr.supabase = _DupFirstSupabase()
+            ok = mgr.insert_contacts([
+                {"lead_place_id": "c3", "name": "Dup Person",
+                 "role": "Manager", "email": "dup@cafethree.com"},
+                {"lead_place_id": "c3", "name": "New Person",
+                 "role": "Owner", "email": "new@cafethree.com"}])
+            self.assertTrue(ok)
+            inserts = [c for c in mgr.supabase.calls if c[0] == "insert"]
+            self.assertEqual([c[1]["email"] for c in inserts],
+                             ["dup@cafethree.com", "new@cafethree.com"])
+            self.assertEqual(len(mgr.get_contacts("c3")), 2)
+
+    def test_should_deep_crawl_gate(self):
+        from reliability import should_deep_crawl
+        self.assertTrue(should_deep_crawl(True, "https://cafe.example"))
+        self.assertFalse(should_deep_crawl(False, "https://cafe.example"))
+        self.assertFalse(should_deep_crawl(True, "N/A"))
+        self.assertFalse(should_deep_crawl(True, None))
+        self.assertFalse(should_deep_crawl(False, None))
 
     def test_placeholder_lead_contacts_local_only_not_synced(self):
         with tempfile.TemporaryDirectory() as d:
